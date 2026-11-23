@@ -12,9 +12,11 @@
 #     codex         本机 codex CLI
 #     antigravity   本机 agy CLI
 #     opencode      本机 opencode CLI
-#     miyu          本机 miyu（交给 Miyu 自己的模型路由）
-# - 供应商来源：用户自己的 ~/.config/shorin-pac/config.json、Miyu 的 ~/.miyu/config/config.jsonc
-#   （只读导入，id 前缀 miyu/）、内置（public 公共 key 与检测到的本机 CLI）。
+#     litemiyu      本机 litemiyu（交给 LiteMiyu 当前的模型）
+#     miyu          本机 miyu（2026 年起的新版 Miyu，交给它自己的模型路由；旧版 0.7 不再支持）
+# - 供应商来源：用户自己的 ~/.config/shorin-pac/config.json；LiteMiyu 的 ~/.config/litemiyu/config.toml
+#   和 Miyu 的 ~/.miyu/etc/config.toml（只读导入，id 前缀 litemiyu/、miyu/，读 TOML 要 python3 3.11+，
+#   没有的话这一层就是空的）；内置（public 公共 key 与检测到的本机 CLI）。
 # - 依赖：bash 4+、jq、curl。fzf 只在交互选择时需要。
 #
 # 对外函数（其余均为内部函数）：
@@ -37,8 +39,6 @@ AI_PROMPT_DIR="$(cd "${AI_LIB_DIR}/.." && pwd)/prompts"
 AI_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/shorin-pac"
 AI_CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/shorin-pac"
 AI_CONFIG_FILE="${AI_CONFIG_DIR}/config.json"
-AI_MIYU_HOME="${MIYU_HOME:-$HOME/.miyu}"
-AI_MIYU_CONFIG="${AI_MIYU_HOME}/config/config.jsonc"
 
 AI_HTTP_TIMEOUT="${SHORIN_PAC_AI_HTTP_TIMEOUT:-600}"
 AI_CLI_TIMEOUT="${SHORIN_PAC_AI_CLI_TIMEOUT:-900}"
@@ -72,7 +72,7 @@ ai_msg() {
     if $AI_IS_CN; then
         case "$key" in
             THINKING) printf '%s' "AI 正在分析" ;;
-            NO_PROVIDER) printf '%s' "未找到可用的 AI 供应商。请运行 pac config 配置，或安装 claude / codex / agy / opencode / miyu 之一。" ;;
+            NO_PROVIDER) printf '%s' "未找到可用的 AI 供应商。请运行 pac config 配置，或安装 claude / codex / agy / opencode / litemiyu / miyu 之一。" ;;
             USING) printf '%s' "使用 AI 供应商：" ;;
             AUTO_HINT) printf '%s' "（自动选择，可用 pac config 更改）" ;;
             ERR_DEPS) printf '%s' "错误：AI 功能需要 curl 和 jq。" ;;
@@ -91,7 +91,7 @@ ai_msg() {
     else
         case "$key" in
             THINKING) printf '%s' "AI is analyzing" ;;
-            NO_PROVIDER) printf '%s' "No usable AI provider found. Run 'pac config', or install one of claude / codex / agy / opencode / miyu." ;;
+            NO_PROVIDER) printf '%s' "No usable AI provider found. Run 'pac config', or install one of claude / codex / agy / opencode / litemiyu / miyu." ;;
             USING) printf '%s' "AI provider:" ;;
             AUTO_HINT) printf '%s' "(auto-selected; change with pac config)" ;;
             ERR_DEPS) printf '%s' "Error: AI features require curl and jq." ;;
@@ -164,37 +164,6 @@ ai_config_update() {
 }
 
 # ------------------------------------------------------------------------------
-# JSONC → JSON（Miyu 配置带注释；jq 不认注释）
-# 处理 // 行注释与 /* */ 块注释，跳过字符串内部；不处理尾随逗号（Miyu 不会写出）。
-# ------------------------------------------------------------------------------
-ai_strip_jsonc() {
-    awk '
-    BEGIN { blk = 0 }
-    {
-        s = $0; out = ""; n = length(s); i = 1; instr = 0; esc = 0
-        while (i <= n) {
-            c = substr(s, i, 1); d = substr(s, i, 2)
-            if (blk) {
-                if (d == "*/") { blk = 0; i += 2 } else { i++ }
-                continue
-            }
-            if (instr) {
-                out = out c
-                if (esc) { esc = 0 }
-                else if (c == "\\") { esc = 1 }
-                else if (c == "\"") { instr = 0 }
-                i++; continue
-            }
-            if (c == "\"") { instr = 1; out = out c; i++; continue }
-            if (d == "//") { break }
-            if (d == "/*") { blk = 1; i += 2; continue }
-            out = out c; i++
-        }
-        print out
-    }'
-}
-
-# ------------------------------------------------------------------------------
 # 供应商来源
 # 每个供应商是一个 JSON 对象：
 #   {id, source, display_name, protocol, base_url, api_key, models[], default_model, binary}
@@ -230,29 +199,127 @@ ai_user_providers() {
     done
 }
 
-ai_miyu_providers() {
-    [[ "$AI_IMPORT_MIYU" == true && -r "$AI_MIYU_CONFIG" ]] || return 0
-    local json
-    json=$(ai_strip_jsonc < "$AI_MIYU_CONFIG" | jq -c . 2>/dev/null) || return 0
-    printf '%s' "$json" | jq -c '
-        . as $root
-        | .providers[]?
-        | select((.enabled | if . == null then true else . end) == true)
-        | (.protocol // "" | ascii_downcase) as $p
-        | . + {
-            id: ("miyu/" + .id),
-            source: "miyu",
-            display_name: ((.display_name // .id) + " (Miyu)"),
-            binary: (
-                if $p == "claude-code" then ($root.plugins.claude_code.binary // "")
-                elif $p == "antigravity" then ($root.plugins.antigravity.binary // "")
-                elif $p == "codex" then ($root.plugins.codex.binary // "")
-                else "" end)
-        }
-        | select(((.models // []) | length) > 0 or ((.default_model // "") != "") or ($p == "claude-code" or $p == "antigravity" or $p == "codex"))
-    ' 2>/dev/null | while IFS= read -r line; do
-        printf '%s\n' "$line" | ai_normalize_provider
-    done
+ai_agent_providers() {
+    # ai_agent_providers <litemiyu|miyu>：只读导入 LiteMiyu / Miyu 里配好的供应商，NDJSON 输出。
+    # 两家的配置是同一种 TOML（[providers.<id>] 的 driver / base_url / key / catalog，[models] chat）：
+    #   LiteMiyu  ~/.config/litemiyu/config.toml + secrets.toml（设了 LITEMIYU_HOME 的在它下面的 config/）
+    #   Miyu      ~/.miyu/etc/config.toml + etc/private/secrets.toml（MIYU_HOME 换数据根；只认新版的布局）
+    # 没写 base_url 的照它们缓存里的 models.dev 目录取地址，再不行照几家常见的；还是没有的不导。
+    # 模型：配置里写了的 + 它们拉过存下的模型列表；主对话的模型是这一家的就当默认。
+    # jq 不认 TOML，所以交给 python3（3.11 起自带 tomllib）；没有 python3 的这一层是空的。
+    local kind="$1"
+    [[ "$AI_IMPORT_MIYU" == true ]] || return 0
+    command -v python3 >/dev/null 2>&1 || return 0
+    python3 - "$kind" <<'PY' 2>/dev/null | while IFS= read -r line; do printf '%s\n' "$line" | ai_normalize_provider; done
+import json, os, sys
+try:
+    import tomllib
+except ImportError:
+    sys.exit(0)
+
+kind = sys.argv[1]
+home = os.path.expanduser("~")
+env = os.environ.get
+
+def xdg(var, default):
+    value = env(var, "")
+    return value if value.startswith("/") else os.path.join(home, default)
+
+if kind == "litemiyu":
+    root = env("LITEMIYU_HOME", "")
+    if root:
+        config_dir, cache_dir = os.path.join(root, "config"), os.path.join(root, "cache")
+    else:
+        config_dir = os.path.join(xdg("XDG_CONFIG_HOME", ".config"), "litemiyu")
+        cache_dir = os.path.join(xdg("XDG_CACHE_HOME", ".cache"), "litemiyu")
+    config, secrets = os.path.join(config_dir, "config.toml"), os.path.join(config_dir, "secrets.toml")
+    label = "LiteMiyu"
+else:
+    root = env("MIYU_HOME", "") or os.path.join(home, ".miyu")
+    if root.startswith("~"):
+        root = os.path.join(home, root[1:].lstrip("/"))
+    # 旧版 0.7 的数据根没有这个标记，配置也是另一种格式：不认。
+    if not os.path.exists(os.path.join(root, ".miyu-layout")):
+        sys.exit(0)
+    config = os.path.join(root, "etc", "config.toml")
+    secrets = os.path.join(root, "etc", "private", "secrets.toml")
+    cache_dir = os.path.join(root, "var", "cache")
+    label = "Miyu"
+
+def load(path):
+    try:
+        with open(path, "rb") as f:
+            return tomllib.load(f)
+    except (OSError, ValueError):
+        return {}
+
+def load_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+data, keys = load(config), load(secrets)
+catalog = None
+# 没写地址、目录里也查不到时照这几家的（同 LiteMiyu 出厂的档案）。
+KNOWN = {"deepseek": "https://api.deepseek.com", "anthropic": "https://api.anthropic.com/v1", "openai": "https://api.openai.com/v1"}
+
+def address(name):
+    global catalog
+    if catalog is None:
+        catalog = load_json(os.path.join(cache_dir, "models", "models-dev.json"))
+    entry = catalog.get(name) if isinstance(catalog, dict) else None
+    api = entry.get("api") if isinstance(entry, dict) else None
+    return api if isinstance(api, str) and api else KNOWN.get(name, "")
+
+chat = (data.get("models") or {}).get("chat") if isinstance(data.get("models"), dict) else None
+providers = data.get("providers")
+for pid, p in (providers.items() if isinstance(providers, dict) else []):
+    if not isinstance(p, dict):
+        continue
+    known_as = p.get("catalog") if isinstance(p.get("catalog"), str) else pid
+    base = p.get("base_url") if isinstance(p.get("base_url"), str) else ""
+    base = base or address(known_as)
+    if not base:
+        continue
+    driver = p.get("driver") if isinstance(p.get("driver"), str) else ""
+    if not driver:
+        driver = "anthropic" if known_as == "anthropic" else "openai-chat"
+    if driver not in ("openai-chat", "openai-responses", "anthropic"):
+        continue
+    key, api_key = p.get("key"), ""
+    if isinstance(key, dict):
+        if isinstance(key.get("secret"), str):
+            value = keys.get(key["secret"])
+            api_key = value if isinstance(value, str) else ""
+        elif isinstance(key.get("env"), str):
+            api_key = "$env:" + key["env"]
+    models = [m for m in (p.get("models") or {})] if isinstance(p.get("models"), dict) else []
+    listed = load_json(os.path.join(cache_dir, "models", "providers", pid + ".json")).get("models")
+    for item in listed if isinstance(listed, list) else []:
+        if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"] not in models:
+            models.append(item["id"])
+    default = ""
+    if isinstance(chat, str) and chat.startswith(pid + "/"):
+        default = chat[len(pid) + 1:]
+    if not models and not default:
+        continue
+    name = p.get("name") if isinstance(p.get("name"), str) and p.get("name") else pid
+    print(json.dumps({
+        "id": kind + "/" + pid, "source": kind, "display_name": name + " (" + label + ")",
+        "protocol": driver, "base_url": base, "api_key": api_key,
+        "models": models, "default_model": default,
+    }, ensure_ascii=False))
+PY
+}
+
+ai_miyu_is_current() {
+    # PATH 上的 miyu 是不是新版（2026 年起，版本号是 年.月.序号）。旧版 0.7 的命令行是另一套，不再支持。
+    local version
+    version=$(miyu --version 2>/dev/null | head -n1) || return 1
+    [[ "$version" =~ ([0-9]+)\.[0-9]+ ]] || return 1
+    (( BASH_REMATCH[1] >= 2026 ))
 }
 
 ai_cli_models_fallback() {
@@ -329,16 +396,20 @@ ai_builtin_providers() {
         jq -cn --argjson m "$(ai_cli_models opencode | jq -Rn '[inputs]')" \
             '{id:"opencode", source:"builtin", display_name:"opencode CLI", protocol:"opencode", models:$m, default_model:($m[0] // "opencode/big-pickle")}'
     fi
-    if [[ -z "$only" || "$only" == miyu ]] && command -v miyu >/dev/null 2>&1; then
+    if [[ -z "$only" || "$only" == litemiyu ]] && command -v litemiyu >/dev/null 2>&1; then
+        jq -cn '{id:"litemiyu", source:"builtin", display_name:"LiteMiyu (uses LiteMiyu current model)", protocol:"litemiyu", models:["auto"], default_model:"auto"}'
+    fi
+    if [[ -z "$only" || "$only" == miyu ]] && command -v miyu >/dev/null 2>&1 && ai_miyu_is_current; then
         jq -cn '{id:"miyu", source:"builtin", display_name:"Miyu (uses Miyu current model)", protocol:"miyu", models:["auto"], default_model:"auto"}'
     fi
 }
 
 ai_all_providers() {
-    # NDJSON；同 id 先到先得：用户配置 > Miyu 导入 > 内置
+    # NDJSON；同 id 先到先得：用户配置 > LiteMiyu / Miyu 导入 > 内置
     {
         ai_user_providers
-        ai_miyu_providers
+        ai_agent_providers litemiyu
+        ai_agent_providers miyu
         ai_builtin_providers | while IFS= read -r line; do printf '%s\n' "$line" | ai_normalize_provider; done
     } | jq -c -s 'unique_by(.id) as $u | [.[] | .id] | unique as $ids
                   | reduce $ids[] as $id ([]; . + [ $u[] | select(.id == $id) ][0:1])
@@ -347,12 +418,13 @@ ai_all_providers() {
 
 ai_get_provider() {
     # ai_get_provider <id> → JSON 或失败
-    # 与 ai_all_providers 同样的优先级（用户配置 > Miyu 导入 > 内置），但内置层只构造
+    # 与 ai_all_providers 同样的优先级（用户配置 > LiteMiyu / Miyu 导入 > 内置），但内置层只构造
     # 这一个 id，因此不会去探测用不到的 CLI 的模型列表。
     local id="$1" found
     found=$({
         ai_user_providers
-        ai_miyu_providers
+        ai_agent_providers litemiyu
+        ai_agent_providers miyu
         ai_builtin_providers "$id" | while IFS= read -r line; do printf '%s\n' "$line" | ai_normalize_provider; done
     } | jq -c --arg id "$id" 'select(.id == $id)' 2>/dev/null | head -n1)
     [[ -n "$found" ]] || return 1
@@ -375,7 +447,7 @@ ai_resolve_key() {
 
 ai_provider_is_cli() {
     case "$1" in
-        claude-code|codex|antigravity|opencode|miyu) return 0 ;;
+        claude-code|codex|antigravity|opencode|litemiyu|miyu) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -391,6 +463,7 @@ ai_provider_binary() {
         codex) printf 'codex' ;;
         antigravity) printf 'agy' ;;
         opencode) printf 'opencode' ;;
+        litemiyu) printf 'litemiyu' ;;
         miyu) printf 'miyu' ;;
     esac
 }
@@ -404,7 +477,7 @@ ai_auto_provider_id() {
     # 枚举一次就够：原先每轮循环都重跑一遍 ai_all_providers，最多五次全量枚举
     local id ids
     ids=$(ai_all_providers | jq -r '.id' 2>/dev/null)
-    for id in opencode claude-code codex antigravity miyu; do
+    for id in opencode claude-code codex antigravity litemiyu miyu; do
         if grep -qxF -- "$id" <<< "$ids"; then
             printf '%s' "$id"
             return 0
@@ -839,20 +912,37 @@ ai_cli_opencode() {
     [[ -s "$out" ]] || ai_cli_fail "$log"
 }
 
-ai_cli_miyu() {
-    # miyu --stdout ask：
-    #   --system-prompt @文件  整体替换 Miyu 的人格提示词，审查规则不再混进用户消息
-    #   --stdin               正文读到 EOF，没有管道探测那 5 万字符的上限（实测 140KB 可用），
-    #                         所以不再需要“让 Miyu 用文件工具自己去读”那条路
-    #   --no-memory           一次性的审查内容不进 Miyu 的长期记忆
-    #   --no-tools            工具关掉时加上；开着时沿用 Miyu 自己配置的工具
+ai_cli_litemiyu() {
+    # litemiyu ask：话从标准输入读到 EOF，回答印在标准输出、过程印在标准错误。
+    #   没有替换系统提示词的参数：审查规则接在正文前面，一起当这句话交出去
+    #   --bare        工具关掉时加上（无功能预设：没有工具，也不带记忆、技能）
+    #   开着工具时用 LiteMiyu 的默认预设；ask 没有人确认，要确认的高危命令它自己会拒绝
+    # 每调一次 LiteMiyu 会留下一个会话（它的 ask 没有不保存的选项）。
     local sys="$1" user="$2" out="$3" workdir="$4" bin log
     bin=$(ai_provider_binary "$AI_PROVIDER_JSON")
     command -v "$bin" >/dev/null 2>&1 || { echo "$(ai_msg ERR_BINARY) $bin" >&2; return 1; }
     log="${out}.log"; : > "$log"
-    local -a args=(--stdout ask --stdin --no-memory --system-prompt "@${sys}")
-    [[ "$AI_ALLOW_TOOLS" == true ]] || args+=(--no-tools)
-    ai_cli_run "$log" "$workdir" "$bin" "${args[@]}" < "$user" | ai_sanitize > "$out" || ai_cli_fail "$log"
+    local -a args=(ask --format text)
+    [[ "$AI_ALLOW_TOOLS" == true ]] || args+=(--bare)
+    ai_cli_run "$log" "$workdir" "$bin" "${args[@]}" \
+        < <(cat "$sys"; printf '\n\n---\n\n'; cat "$user") | ai_sanitize > "$out" || ai_cli_fail "$log"
+    [[ -s "$out" ]] || ai_cli_fail "$log"
+}
+
+ai_cli_miyu() {
+    # miyu ask（新版 Miyu）：话从标准输入读到 EOF。
+    #   没有替换系统提示词的参数：审查规则接在正文前面；--no-persona 不带人格
+    #   --no-memory           一次性的审查内容不进 Miyu 的长期记忆
+    #   --preset none         工具关掉时加上（无功能预设）；开着时沿用 Miyu 的默认预设
+    #   --from shorin-pac     告诉 Miyu 是谁在调它
+    local sys="$1" user="$2" out="$3" workdir="$4" bin log
+    bin=$(ai_provider_binary "$AI_PROVIDER_JSON")
+    command -v "$bin" >/dev/null 2>&1 || { echo "$(ai_msg ERR_BINARY) $bin" >&2; return 1; }
+    log="${out}.log"; : > "$log"
+    local -a args=(ask --format text --no-persona --no-memory --from shorin-pac)
+    [[ "$AI_ALLOW_TOOLS" == true ]] || args+=(--preset none)
+    ai_cli_run "$log" "$workdir" "$bin" "${args[@]}" \
+        < <(cat "$sys"; printf '\n\n---\n\n'; cat "$user") | ai_sanitize > "$out" || ai_cli_fail "$log"
     [[ -s "$out" ]] || ai_cli_fail "$log"
 }
 
@@ -875,6 +965,7 @@ ai_complete() {
         codex) ai_cli_codex "$sys" "$user" "$out" "$workdir" || rc=$? ;;
         antigravity) ai_cli_agy "$sys" "$user" "$out" "$workdir" || rc=$? ;;
         opencode) ai_cli_opencode "$sys" "$user" "$out" "$workdir" || rc=$? ;;
+        litemiyu) ai_cli_litemiyu "$sys" "$user" "$out" "$workdir" || rc=$? ;;
         miyu) ai_cli_miyu "$sys" "$user" "$out" "$workdir" || rc=$? ;;
         *) echo "shorin-pac: unsupported protocol '$proto'" >&2; rc=1 ;;
     esac
@@ -1214,7 +1305,7 @@ pac config add | remove [id]
 pac config ai on|off       enable / disable all AI features / AI 功能总开关
 pac config tools on|off    read-only tools for pacr's leftover scan (AUR review never uses tools)
                            pacr 残留检测时 CLI 后端的只读工具（AUR 审查从不开工具）
-pac config miyu on|off     import providers from Miyu / 导入 Miyu 的供应商
+pac config miyu on|off     import providers from LiteMiyu and Miyu / 导入 LiteMiyu、Miyu 的供应商
 pac config test            send a test message / 发一条测试消息
 pac config path            print the config file path
 EOF
