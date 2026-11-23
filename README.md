@@ -70,14 +70,15 @@ AI 只负责“看证据、报发现”：pac 自己收集 PKGBUILD、`.install`
 | `codex`       | 本机 `codex` CLI                                                                                                                                 |
 | `antigravity` | 本机 `agy` CLI                                                                                                                                   |
 | `opencode`    | 本机 `opencode` CLI                                                                                                                              |
-| `miyu`        | 本机 [Miyu](https://github.com/SHORiN-KiWATA/Miyu)，交给 Miyu 当前的模型路由                                                                     |
+| `litemiyu`    | 本机 [LiteMiyu](https://github.com/miyu-agent/litemiyu)，用 LiteMiyu 当前的模型                                                                   |
+| `miyu`        | 本机 [Miyu](https://github.com/miyu-agent/miyu)（2026 年起的新版），交给 Miyu 当前的模型路由                                                       |
 | `public`      | opencode zen 公共 key（免配置，但额度很小，常被限流，只作兜底）                                                                                  |
 
 AUR 审查不给模型任何工具：证据包里已经有全部原文，而工具只会让不可信的 PKGBUILD 有机会借模型之手执行命令。`pac config tools` 只影响 pacr 的残留检测：开着时本机 CLI 后端可以用只读命令（`ls`、`du` 之类）在家目录里补充查找，`pac config tools off` 关闭。
 
 opencode zen 从 09-19 起给免费模型加了一道「只能从 OpenCode 里用」的闸，第三方客户端一律 `403 · OpenCode's free tier can only be used from within OpenCode`。实测判据是请求得长得像 opencode 发的：流式、工具清单里有 `shell` 和 `read`、带 `x-opencode-*` 头。所以发往 `opencode.ai/zen` 的请求（`public` 兜底和自己配的 zen 节点）会自动改成这个形状——流式，外加两条永不调用的占位工具声明，HTTP 后端本身仍然不开工具。其他端点一个字节都不动。这是对面服务端的策略，他们随时可能改判据。
 
-选择顺序：`--ai <供应商[:模型]>` 参数 > 环境变量 `SHORIN_PAC_AI` > `pac config` 里的选择 > 自动探测（opencode → claude → codex → agy → miyu → public）。
+选择顺序：`--ai <供应商[:模型]>` 参数 > 环境变量 `SHORIN_PAC_AI` > `pac config` 里的选择 > 自动探测（opencode → claude → codex → agy → litemiyu → miyu → public）。
 
 ### 关掉 AI / Turning AI off
 
@@ -93,9 +94,14 @@ opencode zen 从 09-19 起给免费模型加了一道「只能从 OpenCode 里�
 - `pac --check` 是「只做 AI 审查」，和关掉 AI 自相矛盾：和 `--no-ai` 一起给会直接报错，总开关关着时会提示后退出。
 - `pac config` 本身不受开关影响，否则关掉就没法再打开了。
 
-### 与 Miyu 互通
+### 与 LiteMiyu、Miyu 互通
 
-装了 Miyu 的话，`~/.miyu/config/config.jsonc` 里的供应商和模型会以 `miyu/<id>` 的名字出现在选择列表里（含 API key、Claude Code / Antigravity / Codex 中转线），shorin-pac 只读不写。不想导入可以用 `pac config miyu off` 关掉。
+装了 [LiteMiyu](https://github.com/miyu-agent/litemiyu) 或者 [Miyu](https://github.com/miyu-agent/miyu) 的话，它们里面配好的供应商和模型会以 `litemiyu/<id>`、`miyu/<id>` 的名字出现在选择列表里（连同 API key），shorin-pac 只读不写。所以在 LiteMiyu 里配好供应商以后，这里不用再配一遍。
+
+- 读的是 `~/.config/litemiyu/config.toml` 和 `~/.miyu/etc/config.toml`（以及各自的密钥文件）。这两份是 TOML，读它们要 `python3`（3.11 以上）；没有的话这一项不起作用，别的照常。
+- 不想导入可以用 `pac config miyu off` 关掉（两家一起关）。
+- 也可以不导入、直接选 `litemiyu` 或 `miyu` 这两个本机后端，交给它们当前的模型。用 `litemiyu` 时每审查一次，LiteMiyu 的会话列表里会多一个会话。
+- 旧版 Miyu（0.7.x）不再支持：它的配置文件和命令行都和新版不一样。
 
 ## 与 shorin-contrib 的关系 / Relationship to shorin-contrib
 
