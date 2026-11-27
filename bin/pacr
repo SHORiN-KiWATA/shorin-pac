@@ -438,6 +438,16 @@ path_matches_tokens() {
     printf '%s' "$matched"
 }
 
+path_bytes() {
+    # path_bytes <路径> → 打印占用字节数，失败打印 0
+    # 目录里有读不了的子项时 du 仍会打出总数但返回非零；在 pipefail 下写成
+    # `du | cut || echo 0` 会在数字后面再追加一个 0，变成 "N\n0"，jq --argjson 直接报错。
+    local b
+    b=$(du -sb -- "$1" 2>/dev/null | cut -f1) || true
+    [[ "$b" =~ ^[0-9]+$ ]] || b=0
+    printf '%s' "$b"
+}
+
 emit_candidate() {
     # emit_candidate <路径> <location> <matched tokens>：写一行 candidate JSON（去重、黑名单、存在性）
     local path="$1" loc="$2" matched="$3" kind bytes mtime
@@ -446,7 +456,7 @@ emit_candidate() {
     grep -qxF -- "$path" "$SEEN_FILE" 2>/dev/null && return 0
     printf '%s\n' "$path" >> "$SEEN_FILE"
     if [[ -d "$path" ]]; then kind="dir"; else kind="file"; fi
-    bytes=$(du -sb -- "$path" 2>/dev/null | cut -f1 || echo 0)
+    bytes=$(path_bytes "$path")
     mtime=$(stat -c '%y' -- "$path" 2>/dev/null | cut -d. -f1 || echo "")
     jq -cn --arg p "$path" --arg k "$kind" --argjson b "${bytes:-0}" --arg m "$mtime" --arg l "$loc" \
         --argjson t "$(printf '%s\n' $matched | jq -R . | jq -s .)" \
@@ -570,7 +580,7 @@ build_final_list() {
             conf=$(jq -r '.confidence' <<< "$line")
             reason=$(jq -r '.reason // ""' <<< "$line" | tr -d '\n\t')
             if grep -qxF -- "$path" "$SEEN_FILE" 2>/dev/null; then src="ai"; else src="ai_extra"; fi
-            bytes=$(du -sb -- "$path" 2>/dev/null | cut -f1 || echo 0)
+            bytes=$(path_bytes "$path")
             jq -cn --arg p "$path" --arg c "$conf" --arg r "$reason" --arg s "$src" --argjson b "${bytes:-0}" \
                 '{path:$p, confidence:$c, reason:$r, source:$s, bytes:$b}' >> "$FINAL_FILE"
         done < <(jq -c '.leftovers[]' "$result" 2>/dev/null)
