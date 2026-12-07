@@ -16,12 +16,18 @@ Simple fzf-based TUI to install and remove pacman, AUR and Flatpak packages on A
 
 ## 安装 / Install
 
+shorin-pac 自己就能构建 AUR 包，不需要 paru、yay 这类 AUR 助手。第一次安装时用 makepkg 手动装上它：
+
 ```
-paru -S shorin-pac-git      # 或 yay -S shorin-pac-git
+sudo pacman -S --needed base-devel git
+git clone https://aur.archlinux.org/shorin-pac-git.git
+cd shorin-pac-git && makepkg -si
 pac config                  # 选择 AI 供应商和模型（可选，不配也能用本机 CLI 或公共 key）
 ```
 
-装好就是两个命令：`pac` 安装、`pacr` 卸载。
+已经装了 paru 或 yay 的话，也可以直接执行 `paru -S shorin-pac-git`。
+
+装好以后有两个命令：`pac` 用来安装和升级，`pacr` 用来卸载。
 
 ## 命令 / Commands
 
@@ -29,11 +35,27 @@ pac config                  # 选择 AI 供应商和模型（可选，不配也�
 | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
 | `pac [关键词]`                         | 模糊搜索并安装 pacman / AUR / Flatpak 包（检测到 flatpak 时自动纳入），AUR 包安装前可做 AI 安全审查                        |
 | `pac --check [关键词]`                 | 只审查 AUR 包，不安装                                                                                                     |
+| `pac -u [包名...]`                     | 升级系统：先执行 `pacman -Syu`，再列出 AUR 上有新版本的包，审查后重新构建；给出包名时只升级这几个                         |
 | `pacr [关键词]`                        | 模糊搜索并卸载 pacman / AUR / Flatpak 包；回车后询问是否用 AI 检测家目录残留，fzf 里按 Alt+C 直接“卸载并清残留”           |
 | `pacr --scan [关键词]`                 | 只检测并列出残留，不卸载不删除                                                                                            |
 | `pacr --clean` / `--no-clean` / `--rm` | 不询问直接检测 / 跳过检测 / 残留直接删除而不是进回收站                                                                    |
 | `pac --no-ai` / `pacr --no-ai`         | 本次不用 AI，见下面「关掉 AI」                                                                                            |
 | `pac config`                           | 配置 AI 供应商和模型（菜单）；也有 `select` / `show` / `set` / `add` / `remove` / `test` / `ai` / `tools` / `miyu` 子命令 |
+
+## AUR 包是怎么装的 / How AUR packages are installed
+
+pac 不调用 paru 或 yay，而是自己完成解析、审查、构建和安装四步。
+
+1. **解析依赖**：从 AUR 克隆你选的包，读取 `.SRCINFO` 里的 `depends`、`makedepends` 和 `checkdepends`（包括本机架构专属的那几项）。每个依赖按下面的顺序查找：本机已经满足的跳过，然后看已经计划要装的 AUR 包，再看官方源，最后才去 AUR 找同名的包或者 provides 它的包。AUR 里有多个包都能满足同一个依赖时，pac 会列出来让你选。这一步只读静态的 `.SRCINFO`，不会执行 PKGBUILD 里的任何代码。
+2. **审查**：依赖树里的每个 AUR 包都要经过同一套 AI 审查，不只是你选的那几个，因为投毒的包也可能藏在依赖里。审查先从你选的包开始；你决定不装某个包时，只有它才需要的依赖就不再审查。某个依赖没有通过时，依赖它的包也会跳过。
+3. **构建**：先用一条 `pacman -S --asdeps` 命令装好所有官方源依赖，然后按照「被依赖的包先构建」的顺序，逐个执行 `makepkg -sf` 并用 `pacman -U` 安装。新装的 AUR 依赖会被标记为「作为依赖安装」，已经装着的包保持原来的安装原因。源码带 PGP 签名而本机缺少公钥时，pac 会询问你是否用 `gpg --recv-keys` 导入。
+4. **清理**：全部装完以后，pac 会列出只在构建时用到、现在没有别的包需要的依赖，并询问是否卸掉。
+
+构建目录在 `~/.cache/shorin-pac/build/<pkgbase>`，每次都重新完整克隆，因为审查需要完整的 Git 历史，目录里也不能留有上次构建的文件。下载的源码按 pkgbase 缓存在 `~/.cache/shorin-pac/sources/`。如果你在 `makepkg.conf` 里设置了 `SRCDEST`，pac 会使用你的设置。
+
+`pac -u` 判断升级时只比较 AUR 上的版本号，所以 `-git` 这类包只有在 AUR 上的版本号变化时才会出现在升级列表里。`pacman.conf` 里 `IgnorePkg` 列出的包会被跳过。
+
+pac 不能用 root 运行，因为 makepkg 不允许 root 构建，需要权限的步骤会调用 `sudo`。
 
 ## 残留清理是怎么做的 / How leftover cleanup works
 
@@ -89,7 +111,7 @@ opencode zen 从 09-19 起给免费模型加了一道「只能从 OpenCode 里�
 
 关掉之后：
 
-- `pac` 不再审查 AUR 包，也不会每个包追问一遍「不审查直接安装?」，直接交给 paru / yay 安装。这时**不再传 `--skipreview`**，paru 自己那道 PKGBUILD 复核照常出现——你关的是 AI，不是所有复核。
+- `pac` 不再用 AI 审查 AUR 包，而是在构建每个包之前问你一句「构建并安装？[Y/n/v]」。输入 `v` 可以先用分页器查看 PKGBUILD 等构建文件。你关掉的是 AI，不是所有复核。
 - `pacr` 不再检测残留，也不再追问。仍然想要没有 AI 的那版（纯按名称匹配的启发式）就明确写 `pacr --clean` 或 `pacr --scan`。
 - `pac --check` 是「只做 AI 审查」，和关掉 AI 自相矛盾：和 `--no-ai` 一起给会直接报错，总开关关着时会提示后退出。
 - `pac config` 本身不受开关影响，否则关掉就没法再打开了。

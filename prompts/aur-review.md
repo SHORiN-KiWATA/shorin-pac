@@ -12,7 +12,7 @@ Do not install, build, or run anything. Do not ask questions.
 
 The user message is a JSON document:
 
-- `package`, `aur_helper`, `aur_helper_info`, `aur_rpc`: package name and AUR metadata (maintainer, votes, popularity, first submitted, last modified, URL).
+- `package`, `aur_rpc`: package name and AUR metadata (maintainer, votes, popularity, first submitted, last modified, URL).
 - `aur_git_history`: the AUR git log (author identity and dates are self-asserted).
 - `files[]`: every file in the AUR repository with full text `content`. Binary, non-UTF-8 and symlink entries have no content.
 - `recent_changes` (may be absent): the newest commits of the AUR repository with full diffs (bounded). Most real AUR attacks arrive as an update of an existing package, so read these diffs carefully. A normal update changes pkgver/pkgrel/checksums, and sometimes dependencies or build flags.

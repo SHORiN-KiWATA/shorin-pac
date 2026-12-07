@@ -105,7 +105,6 @@ if [[ "$IS_CHINESE_LOCALE" == true ]]; then
     MSG[FEAT_4]="- 视觉标识：蓝色(官方源) | 紫色(AUR) | 青色(Flatpak)"
     MSG[EX]="示例："
     MSG[ERR_FZF]="错误：未找到 fzf，请先安装。"
-    MSG[ERR_HELPER]="错误：未找到 paru 或 yay，请至少安装其中一个作为 AUR 助手。"
     MSG[REMOVING_PAC]=">> 准备卸载 (Pacman/AUR)："
     MSG[REMOVING_FPK]=">> 准备卸载 (Flatpak)："
     MSG[HEADER]="Tab:多选 | Enter:卸载 | Alt+C:卸载并清残留 | Ctrl+R:刷新 | Esc:退出"
@@ -162,7 +161,6 @@ else
     MSG[FEAT_4]="- Visuals: Blue(Repo) | Purple(AUR) | Cyan(Flatpak)"
     MSG[EX]="Example:"
     MSG[ERR_FZF]="Error: fzf not found."
-    MSG[ERR_HELPER]="Error: Neither paru nor yay found. Please install an AUR helper."
     MSG[REMOVING_PAC]=">> Preparing to remove (Pacman/AUR):"
     MSG[REMOVING_FPK]=">> Preparing to remove (Flatpak):"
     MSG[HEADER]="Tab:Multi-Select | Enter:Remove | Alt+C:Remove+Clean | Ctrl+R:Reload | Esc:Exit"
@@ -222,18 +220,17 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# --- 4. 核心依赖检查与动态 Helper 探测 ---
+# --- 4. 核心依赖检查 ---
 command -v fzf >/dev/null 2>&1 || { echo "${MSG[ERR_FZF]}" >&2; exit 1; }
 
-AUR_HELPER=""
-if command -v paru >/dev/null 2>&1; then
-    AUR_HELPER="paru"
-elif command -v yay >/dev/null 2>&1; then
-    AUR_HELPER="yay"
-else
-    echo "${MSG[ERR_HELPER]}" >&2
-    exit 1
-fi
+# 卸载只用 pacman，AUR 包装好以后和官方源的包一样由 pacman 管理
+run_pacman_root() {
+    if (( EUID == 0 )); then
+        pacman "$@"
+    else
+        sudo pacman "$@"
+    fi
+}
 
 HAS_FLATPAK=false
 if command -v flatpak >/dev/null 2>&1; then
@@ -772,7 +769,7 @@ PREVIEW_CMD="
 line={}
 if [[ \"\$line\" == PKG:* ]]; then
     pkg=\$(echo \"\$line\" | awk '{print \$3}')
-    ${AUR_HELPER} -Qi \"\$pkg\"
+    pacman -Qi \"\$pkg\"
 elif [[ \"\$line\" == FLTK:* ]]; then
     appid=\$(echo \"\$line\" | awk '{print \$NF}')
     flatpak info \"\$appid\"
@@ -782,7 +779,7 @@ fi
 COLOR_YELLOW=$'\033[33m'
 COLOR_CYAN=$'\033[36m'
 COLOR_RESET=$'\033[0m'
-FZF_HEADER="${MSG[HEADER]} | ${COLOR_YELLOW}${AUR_HELPER}${COLOR_RESET}"
+FZF_HEADER="${MSG[HEADER]} | ${COLOR_YELLOW}pacman${COLOR_RESET}"
 if [ "$HAS_FLATPAK" = true ]; then
     FZF_HEADER+=" & ${COLOR_CYAN}Flatpak${COLOR_RESET}"
 fi
@@ -885,7 +882,7 @@ if [[ ${#PAC_PKGS[@]} -gt 0 ]]; then
     echo -e "\n\033[34m${MSG[REMOVING_PAC]}\033[0m"
     echo "${PAC_PKGS[*]}"
     echo "----------------------------------------"
-    LC_ALL="$ORIGINAL_LANG" "$AUR_HELPER" -Rns "${PAC_PKGS[@]}" || REMOVE_OK=false
+    LC_ALL="$ORIGINAL_LANG" run_pacman_root -Rns "${PAC_PKGS[@]}" || REMOVE_OK=false
 fi
 if [[ ${#FPK_PKGS[@]} -gt 0 ]]; then
     echo -e "\n\033[36m${MSG[REMOVING_FPK]}\033[0m"
