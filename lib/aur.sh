@@ -180,7 +180,7 @@ aur_clone() {
     aur_valid_name "$base" || return 1
     rm -rf -- "$dir"
     mkdir -p -- "$AUR_BUILD_ROOT"
-    aur_gray "\$ git clone $AUR_URL/$base.git"
+    aur_gray "   \$ git clone $AUR_URL/$base.git"
     GIT_TERMINAL_PROMPT=0 git clone --quiet -- "$AUR_URL/$base.git" "$dir" >&2 || return 1
     [[ -f "$dir/.SRCINFO" && -f "$dir/PKGBUILD" ]] || return 1
     AUR_BASE_DIR[$base]="$dir"
@@ -196,6 +196,7 @@ aur_plan() {
             return 1
         fi
         AUR_BASE_LIST+=("$base")
+        # shellcheck disable=SC2034  # bin/pac 的审查提示里用
         AUR_BASE_REQBY[$base]="$reqby"
         AUR_BASE_NAMES[$base]=""
         AUR_BASE_EDGES[$base]=""
@@ -355,7 +356,6 @@ aur_resolve() {
     local info name base qi=0
     aur_reset_plan
     echo -e "\n\033[35m${MSG[AUR_RESOLVING]}\033[0m $*"
-    echo "----------------------------------------"
     if ! info=$(aur_rpc_info "$@"); then
         echo "${MSG[AUR_ERR_RPC]}" >&2
         return 1
@@ -395,24 +395,78 @@ aur_base_label() {
 }
 
 aur_print_plan() {
-    local b names role repo_deps=""
-    echo -e "\n\033[35m${MSG[AUR_PLAN_TITLE]}\033[0m"
-    for b in "${AUR_BASE_ORDER[@]}"; do
-        names="${AUR_BASE_NAMES[$b]}"
-        [[ "$names" == "$b" ]] || names="$names ($b)"
-        if aur_base_is_target "$b"; then
-            role="${MSG[AUR_PLAN_TARGET]}"
-        else
-            # shellcheck disable=SC2059
-            role=$(printf "${MSG[AUR_PLAN_DEP]}" "${AUR_BASE_REQBY[$b]}")
+    # 构建计划画成依赖树：根是你选的包，下面是它要的 AUR 依赖；同一个包第二次出现时灰显。
+    # 最后列出要从官方源装的依赖。
+    local b row depth prefix base repeat label width=0 cols repo_deps=""
+    local -a rows=() deps=()
+    local -A shown=()
+    # 行内用 \x1f 分隔：它不是空白字符，根节点的空前缀不会被 read 合并掉
+    _aur_plan_walk() {
+        # _aur_plan_walk PKGBASE DEPTH 本行前缀 子行前缀
+        local v="$1" d="$2" pre="$3" kid_pre="$4" i n
+        local -a kids=()
+        if [[ -n "${shown[$v]:-}" ]]; then
+            rows+=("$d"$'\x1f'"$pre"$'\x1f'"$v"$'\x1f'1)
+            return 0
         fi
-        printf "   %-40s %-24s \033[90m%s\033[0m\n" "$names" "${AUR_BASE_VERSION[$b]}" "$role"
-        repo_deps+="${AUR_BASE_REPO_DEPS[$b]}"
+        shown[$v]=1
+        rows+=("$d"$'\x1f'"$pre"$'\x1f'"$v"$'\x1f'0)
+        read -r -a kids <<< "${AUR_BASE_EDGES[$v]}"
+        n=${#kids[@]}
+        for (( i = 0; i < n; i++ )); do
+            if (( i == n - 1 )); then
+                _aur_plan_walk "${kids[i]}" $((d + 1)) "${kid_pre}└─ " "${kid_pre}   "
+            else
+                _aur_plan_walk "${kids[i]}" $((d + 1)) "${kid_pre}├─ " "${kid_pre}│  "
+            fi
+        done
+    }
+    for b in "${AUR_BASE_LIST[@]}"; do
+        aur_base_is_target "$b" && _aur_plan_walk "$b" 0 "" ""
     done
-    repo_deps=$(printf '%s' "$repo_deps" | awk 'NF && !seen[$0]++' | tr '\n' ' ')
-    if [[ -n "$repo_deps" ]]; then
-        printf "   \033[90m%s %s\033[0m\n" "${MSG[AUR_PLAN_REPO]}" "$repo_deps"
+
+    _aur_plan_label() {
+        # 要装的包名，和 pkgbase 不同名时（拆分包）后面带上 [pkgbase]
+        local joined="${AUR_BASE_NAMES[$1]// /, }"
+        if [[ "$joined" == "$1" ]]; then
+            printf '%s' "$joined"
+        else
+            printf '%s [%s]' "$joined" "$1"
+        fi
+    }
+    for row in "${rows[@]}"; do
+        IFS=$'\x1f' read -r depth prefix base repeat <<< "$row"
+        label=$(_aur_plan_label "$base")
+        (( depth * 3 + ${#label} > width )) && width=$(( depth * 3 + ${#label} ))
+    done
+
+    printf "\n\033[35m%s (%d)\033[0m\n" "${MSG[AUR_PLAN_TITLE]}" "${#AUR_BASE_ORDER[@]}"
+    for row in "${rows[@]}"; do
+        IFS=$'\x1f' read -r depth prefix base repeat <<< "$row"
+        label=$(_aur_plan_label "$base")
+        if [[ "$repeat" == 1 ]]; then
+            printf "   \033[90m%s%s\033[0m\n" "$prefix" "$label"
+            continue
+        fi
+        # 包名加粗；拆分包的 [pkgbase] 灰显；版本号绿色并按列对齐
+        local shown_names="${AUR_BASE_NAMES[$base]// /, }" tail=""
+        [[ "$shown_names" == "$base" ]] || tail=" [$base]"
+        printf "   \033[90m%s\033[0m\033[1m%s\033[0m\033[90m%s\033[0m%*s  \033[32m%s\033[0m\n" \
+            "$prefix" "$shown_names" "$tail" $(( width - depth * 3 - ${#label} )) "" "${AUR_BASE_VERSION[$base]}"
+    done
+
+    for b in "${AUR_BASE_ORDER[@]}"; do
+        repo_deps+="${AUR_BASE_REPO_DEPS[$b]:-}"
+    done
+    mapfile -t deps < <(printf '%s' "$repo_deps" | awk 'NF && !seen[$0]++')
+    if (( ${#deps[@]} )); then
+        cols=$(tput cols 2>/dev/null || echo 80)
+        (( cols > 20 )) || cols=80
+        printf "\033[35m%s (%d)\033[0m\n" "${MSG[AUR_PLAN_REPO]}" "${#deps[@]}"
+        printf '%s  ' "${deps[@]}" | fold -s -w $(( cols - 4 )) | sed 's/^/   /; s/ *$//'
+        printf '\n'
     fi
+    return 0
 }
 
 aur_base_still_needed() {
