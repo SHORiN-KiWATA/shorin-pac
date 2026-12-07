@@ -83,7 +83,12 @@ ai_msg() {
             RETRY_JSON) printf '%s' "AI 输出格式不对，正在重试一次..." ;;
             ERR_BINARY) printf '%s' "错误：未找到命令：" ;;
             ERR_NO_KEY) printf '%s' "错误：该供应商没有配置 API key：" ;;
-            SELECT_HEADER) printf '%s' "选择 AI 供应商 / 模型 | Enter:选择 | Esc:取消" ;;
+            SELECT_HEADER) printf '%s' "选择 AI 供应商 / 模型 | Enter:选择 | Esc:取消 | ● 当前" ;;
+            TAG_PUBLIC) printf '%s' "免费公共 key · 常被限流" ;;
+            TAG_CLI) printf '%s' "本机 CLI" ;;
+            TAG_AGENT) printf '%s' "本机 · 用 %s 当前的模型" ;;
+            TAG_IMPORT) printf '%s' "来自 %s 的配置" ;;
+            TAG_USER) printf '%s' "自定义 · %s" ;;
             SELECTED) printf '%s' "已选择：" ;;
             RATE_LIMIT) printf '%s' "供应商限流（429）。公共 key 额度有限，建议在 pac config 里配置自己的供应商。" ;;
             *) printf '%s' "$key" ;;
@@ -102,7 +107,12 @@ ai_msg() {
             RETRY_JSON) printf '%s' "AI output was malformed, retrying once..." ;;
             ERR_BINARY) printf '%s' "Error: command not found:" ;;
             ERR_NO_KEY) printf '%s' "Error: no API key configured for provider:" ;;
-            SELECT_HEADER) printf '%s' "Select AI provider / model | Enter:select | Esc:cancel" ;;
+            SELECT_HEADER) printf '%s' "Select AI provider / model | Enter:select | Esc:cancel | ● current" ;;
+            TAG_PUBLIC) printf '%s' "free public key · often rate limited" ;;
+            TAG_CLI) printf '%s' "local CLI" ;;
+            TAG_AGENT) printf '%s' "local · uses the current model of %s" ;;
+            TAG_IMPORT) printf '%s' "from the %s configuration" ;;
+            TAG_USER) printf '%s' "custom · %s" ;;
             SELECTED) printf '%s' "Selected:" ;;
             RATE_LIMIT) printf '%s' "Provider rate limited (429). The public key has a small quota; configure your own provider in 'pac config'." ;;
             *) printf '%s' "$key" ;;
@@ -307,7 +317,7 @@ for pid, p in (providers.items() if isinstance(providers, dict) else []):
         continue
     name = p.get("name") if isinstance(p.get("name"), str) and p.get("name") else pid
     print(json.dumps({
-        "id": kind + "/" + pid, "source": kind, "display_name": name + " (" + label + ")",
+        "id": kind + "/" + pid, "source": kind, "display_name": name,
         "protocol": driver, "base_url": base, "api_key": api_key,
         "models": models, "default_model": default,
     }, ensure_ascii=False))
@@ -402,17 +412,17 @@ ai_cli_provider_json() {
         codex)
             m=$(ai_cli_models codex | jq -Rn '[inputs]')
             jq -cn --argjson m "$m" \
-                '{id:"codex", source:"builtin", display_name:"Codex CLI", protocol:"codex", models:$m, default_model:($m[0] // "gpt-5.6-terra")}'
+                '{id:"codex", source:"builtin", display_name:"Codex", protocol:"codex", models:$m, default_model:($m[0] // "gpt-5.6-terra")}'
             ;;
         antigravity)
             m=$(ai_cli_models antigravity | jq -Rn '[inputs]')
             jq -cn --argjson m "$m" \
-                '{id:"antigravity", source:"builtin", display_name:"Antigravity CLI (agy)", protocol:"antigravity", models:$m, default_model:($m[0] // "gemini-3.8-flash-high")}'
+                '{id:"antigravity", source:"builtin", display_name:"Antigravity", protocol:"antigravity", models:$m, default_model:($m[0] // "gemini-3.8-flash-high")}'
             ;;
         opencode)
             m=$(ai_cli_models opencode | jq -Rn '[inputs]')
             jq -cn --argjson m "$m" \
-                '{id:"opencode", source:"builtin", display_name:"opencode CLI", protocol:"opencode", models:$m, default_model:($m[0] // "opencode/big-pickle")}'
+                '{id:"opencode", source:"builtin", display_name:"opencode", protocol:"opencode", models:$m, default_model:($m[0] // "opencode/big-pickle")}'
             ;;
     esac
 }
@@ -428,18 +438,18 @@ ai_builtin_providers() {
     local only="${1:-}" id bin dir
     local -a cli_ids=() pids=()
     if [[ -z "$only" || "$only" == public ]]; then
-        jq -cn '{id:"public", source:"builtin", display_name:"OpenCode Zen public key (rate limited)", protocol:"openai-chat",
+        jq -cn '{id:"public", source:"builtin", display_name:"OpenCode Zen", protocol:"openai-chat",
                  base_url:"https://opencode.ai/zen/v1", api_key:"public", models:["big-pickle","mimo-v2.5-free"], default_model:"big-pickle"}'
     fi
     if [[ -z "$only" || "$only" == claude-code ]] && command -v claude >/dev/null 2>&1; then
-        jq -cn '{id:"claude-code", source:"builtin", display_name:"Claude Code CLI", protocol:"claude-code",
+        jq -cn '{id:"claude-code", source:"builtin", display_name:"Claude Code", protocol:"claude-code",
                  models:["sonnet","opus","haiku","fable"], default_model:"sonnet"}'
     fi
     if [[ -z "$only" || "$only" == litemiyu ]] && command -v litemiyu >/dev/null 2>&1; then
-        jq -cn '{id:"litemiyu", source:"builtin", display_name:"LiteMiyu (uses LiteMiyu current model)", protocol:"litemiyu", models:["auto"], default_model:"auto"}'
+        jq -cn '{id:"litemiyu", source:"builtin", display_name:"LiteMiyu", protocol:"litemiyu", models:["auto"], default_model:"auto"}'
     fi
     if [[ -z "$only" || "$only" == miyu ]] && command -v miyu >/dev/null 2>&1 && ai_miyu_is_current; then
-        jq -cn '{id:"miyu", source:"builtin", display_name:"Miyu (uses Miyu current model)", protocol:"miyu", models:["auto"], default_model:"auto"}'
+        jq -cn '{id:"miyu", source:"builtin", display_name:"Miyu", protocol:"miyu", models:["auto"], default_model:"auto"}'
     fi
     for id in codex antigravity opencode; do
         [[ -z "$only" || "$only" == "$id" ]] || continue
@@ -1091,29 +1101,67 @@ ai_json_complete() {
 # ------------------------------------------------------------------------------
 
 ai_selection_rows() {
-    # 每行：provider_id<TAB>model<TAB>供应商显示名<TAB>来源标签（边枚举边输出）
+    # 每行：provider_id<TAB>model<TAB>显示名<TAB>source<TAB>protocol（边枚举边输出）
     ai_all_providers | jq -r --unbuffered '
         . as $p
         | (.models | if length == 0 then [""] else . end)[]
-        | [$p.id, ., $p.display_name, ($p.source + "/" + $p.protocol)]
+        | [$p.id, ., $p.display_name, $p.source, $p.protocol]
         | @tsv'
 }
 
-ai_select_interactive() {
-    # 枚举直接接进 fzf：不用问 CLI 的供应商马上显示，codex / agy / opencode 的模型列表到了再补上
-    command -v fzf >/dev/null 2>&1 || { echo "shorin-pac: fzf is required for interactive selection" >&2; return 1; }
-    local current chosen provider model
-    current="$(ai_config_get '.selected.provider // ""'):$(ai_config_get '.selected.model // ""')"
-    chosen=$(ai_selection_rows | awk -F'\t' -v cur="$current" '
-        BEGIN { OFS = "\t" }
+ai_selection_render() {
+    # 把 ai_selection_rows 的行排成 fzf 的显示列：标记 供应商 模型 说明。
+    # 同一供应商的第一行写全；后面几行的供应商名灰显（留着是为了搜「codex」能搜到整组）、不重复说明。
+    # 当前选中的那一行由调用方先送进来，这里跳过它的第二次出现。
+    # gawk 在 UTF-8 locale 下按字符算长度，「…」不会把后面的列挤歪。
+    LC_ALL=C.UTF-8 awk -F'\t' -v cur="$1" \
+        -v t_public="$(ai_msg TAG_PUBLIC)" -v t_cli="$(ai_msg TAG_CLI)" -v t_agent="$(ai_msg TAG_AGENT)" \
+        -v t_import="$(ai_msg TAG_IMPORT)" -v t_user="$(ai_msg TAG_USER)" '
+        function fit(s, w) { return length(s) > w ? substr(s, 1, w - 1) "…" : s }
+        function tag(id, src, proto) {
+            if (src == "builtin") {
+                if (id == "public") return t_public
+                if (proto == "litemiyu") return sprintf(t_agent, "LiteMiyu")
+                if (proto == "miyu") return sprintf(t_agent, "Miyu")
+                return t_cli
+            }
+            if (src == "litemiyu") return sprintf(t_import, "LiteMiyu")
+            if (src == "miyu") return sprintf(t_import, "Miyu")
+            return sprintf(t_user, proto)
+        }
         {
-            mark = ($1 ":" $2 == cur) ? "●" : " "
-            # 显示列：标记  供应商名(定宽)  模型(定宽)  来源
-            name = $3; if (length(name) > 26) name = substr(name, 1, 25) "…"
-            model = $2; if (length(model) > 34) model = substr(model, 1, 33) "…"
-            printf "%s\t%s\t%s %-27s %-35s \033[90m%s\033[0m\n", $1, $2, mark, name, model, $4
+            key = $1 ":" $2
+            if (key == cur && seen_cur++) next
+            mark = (key == cur) ? "\033[32m●\033[0m" : " "
+            name = sprintf("%-16s", fit($3, 16))
+            model = sprintf("%-38s", fit($2, 38))
+            if (key != cur && $1 == last) {
+                printf "%s\t%s\t%s \033[90m%s\033[0m %s\n", $1, $2, mark, name, model
+            } else {
+                printf "%s\t%s\t%s %s %s \033[90m%s\033[0m\n", $1, $2, mark, name, model, tag($1, $4, $5)
+            }
+            if (key != cur) last = $1
             fflush()
-        }' | fzf --ansi --with-nth=3.. --delimiter='\t' --height=70% --layout=reverse --border --tiebreak=index \
+        }'
+}
+
+ai_select_interactive() {
+    # 枚举直接接进 fzf：不用问 CLI 的供应商马上显示，codex / agy / opencode 的模型列表到了再补上。
+    # 当前选中的放在第一行，光标一开始就在它上面。
+    command -v fzf >/dev/null 2>&1 || { echo "shorin-pac: fzf is required for interactive selection" >&2; return 1; }
+    local cur_provider cur_model current chosen provider model
+    cur_provider=$(ai_config_get '.selected.provider // ""')
+    cur_model=$(ai_config_get '.selected.model // ""')
+    current="${cur_provider}:${cur_model}"
+    chosen=$({
+        if [[ -n "$cur_provider" ]]; then
+            ai_get_provider "$cur_provider" 2>/dev/null | jq -r --arg m "$cur_model" \
+                'select(any(.models[]?; . == $m) or ((.models | length) == 0 and $m == ""))
+                 | [.id, $m, .display_name, .source, .protocol] | @tsv' 2>/dev/null || true
+        fi
+        ai_selection_rows
+    } | ai_selection_render "$current" |
+        fzf --ansi --with-nth=3.. --delimiter='\t' --height=70% --layout=reverse --border --tiebreak=index \
             --header "$(ai_msg SELECT_HEADER)") || return 1
     [[ -n "$chosen" ]] || return 1
     provider=$(cut -f1 <<< "$chosen")
