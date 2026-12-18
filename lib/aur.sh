@@ -576,7 +576,7 @@ aur_build_one() {
     echo "----------------------------------------"
     aur_pgp_keys "$base" || return 1
 
-    aur_gray "\$ cd $dir && makepkg -sf --noconfirm"
+    aur_gray "\$ cd $dir && makepkg -sf"
     if ! (
         cd "$dir" || exit 1
         # 源码按 pkgbase 分开缓存，下次构建（升级、-git 包）不用重新下载
@@ -584,7 +584,7 @@ aur_build_one() {
             export SRCDEST="${AUR_SRC_ROOT}/$base"
             mkdir -p -- "$SRCDEST"
         fi
-        LC_ALL="$ORIGINAL_LANG" makepkg -sf --noconfirm
+        LC_ALL="$ORIGINAL_LANG" makepkg -sf
     ); then
         printf "\033[31m${MSG[AUR_BUILD_FAIL]}\033[0m\n" "$base" >&2
         return 1
@@ -607,8 +607,8 @@ aur_build_one() {
         return 1
     fi
 
-    aur_gray "\$ sudo pacman -U --noconfirm ${picked[*]}"
-    if ! aur_pacman -U --noconfirm -- "${picked[@]}"; then
+    aur_gray "\$ sudo pacman -U ${picked[*]}"
+    if ! aur_pacman -U -- "${picked[@]}"; then
         printf "\033[31m${MSG[AUR_INSTALL_FAIL]}\033[0m\n" "${AUR_BASE_NAMES[$base]}" >&2
         return 1
     fi
@@ -637,8 +637,8 @@ aur_build_all() {
     if (( ${#deps[@]} )); then
         echo -e "\n\033[32m${MSG[AUR_INSTALL_REPO_DEPS]}\033[0m ${deps[*]}"
         echo "----------------------------------------"
-        aur_gray "\$ sudo pacman -S --needed --asdeps --noconfirm ${deps[*]}"
-        if ! aur_pacman -S --needed --asdeps --noconfirm -- "${deps[@]}"; then
+        aur_gray "\$ sudo pacman -S --needed --asdeps ${deps[*]}"
+        if ! aur_pacman -S --needed --asdeps -- "${deps[@]}"; then
             echo -e "\033[31m${MSG[AUR_REPO_DEPS_FAIL]}\033[0m" >&2
             return 1
         fi
