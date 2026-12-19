@@ -11,7 +11,16 @@
 # 规划以 pkgbase 为单位（一个 pkgbase 克隆、审查、构建一次），按依赖拓扑序构建，
 # 每构建完一个就装上，后面的包构建时就能找到它。
 
-AUR_URL="${SHORIN_PAC_AUR_URL:-https://aur.archlinux.org}"
+# AUR 地址：环境变量 SHORIN_PAC_AUR_URL > pac config aur 里存的 aur_url > 官方。
+# 包列表（packages.gz）、RPC（/rpc/v5）、git 克隆（/<pkgbase>.git）都从这一个地址派生，
+# 所以只接受实现了 aurweb 这三样接口的镜像。
+AUR_OFFICIAL_URL="https://aur.archlinux.org"
+aur_configured_url() {
+    jq -r '.aur_url // empty' "${XDG_CONFIG_HOME:-$HOME/.config}/shorin-pac/config.json" 2>/dev/null || true
+}
+AUR_URL="${SHORIN_PAC_AUR_URL:-$(aur_configured_url)}"
+AUR_URL="${AUR_URL:-$AUR_OFFICIAL_URL}"
+AUR_URL="${AUR_URL%/}"
 AUR_ARCH="$(uname -m)"
 AUR_BUILD_ROOT="${CACHE_DIR}/build"
 AUR_SRC_ROOT="${CACHE_DIR}/sources"
@@ -252,7 +261,7 @@ aur_pick_provider() {
         [.Name, .Version, .PackageBase, ((.Provides // []) | join("\u001f"))] | @tsv' <<< "$info")
 
     if ! cands=$(aur_rpc_provides "$dn"); then
-        echo "${MSG[AUR_ERR_RPC]}" >&2
+        printf "${MSG[AUR_ERR_RPC]}\n" "$AUR_URL" >&2
         return 1
     fi
     while IFS=$'\t' read -r name ver base votes provides; do
@@ -311,7 +320,7 @@ aur_expand() {
     (( ${#need[@]} )) || return 0
 
     if ! info=$(aur_rpc_info "${dnames[@]}"); then
-        echo "${MSG[AUR_ERR_RPC]}" >&2
+        printf "${MSG[AUR_ERR_RPC]}\n" "$AUR_URL" >&2
         return 1
     fi
     for dep in "${need[@]}"; do
@@ -357,7 +366,7 @@ aur_resolve() {
     aur_reset_plan
     echo -e "\n\033[35m${MSG[AUR_RESOLVING]}\033[0m $*"
     if ! info=$(aur_rpc_info "$@"); then
-        echo "${MSG[AUR_ERR_RPC]}" >&2
+        printf "${MSG[AUR_ERR_RPC]}\n" "$AUR_URL" >&2
         return 1
     fi
     for name in "$@"; do
@@ -712,17 +721,17 @@ aur_preview() {
     local pkg="$1" cache="$2/aur-info-$1.json" info
     aur_valid_name "$pkg" || return 0
     if [[ ! -s "$cache" ]]; then
-        info=$(aur_rpc_info "$pkg") || { echo "${MSG[AUR_ERR_RPC]}"; return 0; }
+        info=$(aur_rpc_info "$pkg") || { printf "${MSG[AUR_ERR_RPC]}\n" "$AUR_URL"; return 0; }
         printf '%s' "$info" > "$cache" 2>/dev/null || true
     else
         info=$(< "$cache")
     fi
-    jq -r --arg pkg "$pkg" --argjson L "${MSG[AUR_PREVIEW_LABELS]}" '
+    jq -r --arg pkg "$pkg" --arg aur "$AUR_URL" --argjson L "${MSG[AUR_PREVIEW_LABELS]}" '
         def j: if . == null or . == [] then "-" elif type == "array" then join("  ") else tostring end;
         def d: if . == null then "-" else todate end;
         first(.[] | select(.Name == $pkg)) // empty
         | [ [$L.repo, "aur"], [$L.name, .Name], [$L.base, .PackageBase], [$L.version, .Version],
-            [$L.desc, .Description], [$L.url, .URL], [$L.aur_url, "https://aur.archlinux.org/packages/\(.Name)"],
+            [$L.desc, .Description], [$L.url, .URL], [$L.aur_url, "\($aur)/packages/\(.Name)"],
             [$L.license, (.License | j)], [$L.provides, (.Provides | j)], [$L.depends, (.Depends | j)],
             [$L.makedepends, (.MakeDepends | j)], [$L.optdepends, (.OptDepends | j)],
             [$L.conflicts, (.Conflicts | j)], [$L.maintainer, (.Maintainer // $L.orphan)],

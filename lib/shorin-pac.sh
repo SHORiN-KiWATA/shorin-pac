@@ -29,7 +29,7 @@
 #   ai_json_complete SYS USER OUT [WORKDIR] [JQ_CHECK]   补全 + 抽取 JSON + 校验（失败重试一次）
 #   ai_select_interactive         fzf 选择供应商/模型并写入配置
 #   ai_describe_selection         一行文字描述当前选择
-#   config_main [子命令]          `pac config` 入口（菜单 / select / show / set / add / remove / test / path）
+#   config_main [子命令]          `pac config` 入口（菜单 / select / show / set / add / remove / test / aur / path）
 
 [[ -n "${SHORIN_PAC_AI_LOADED:-}" ]] && return 0
 SHORIN_PAC_AI_LOADED=1
@@ -1187,6 +1187,19 @@ config_msg() {
             M_TEST) printf '%s' "测试当前供应商" ;;
             M_SHOW) printf '%s' "查看当前配置" ;;
             M_AI) printf '%s' "AI 功能总开关" ;;
+            M_AUR) printf '%s' "AUR 地址" ;;
+            AUR_HEADER) printf '%s' "AUR 地址 | Enter:选择 | Esc:返回" ;;
+            AUR_OFFICIAL) printf '%s' "官方" ;;
+            AUR_MIRROR) printf '%s' "镜像" ;;
+            AUR_CUSTOM) printf '%s' "自定义地址..." ;;
+            AUR_CUSTOM_TAG) printf '%s' "自定义" ;;
+            AUR_ASK_URL) printf '%s' "AUR 地址（例如 https://vaur.butterfly.so）: " ;;
+            AUR_BAD_URL) printf '%s' "错误：地址要以 http:// 或 https:// 开头。" ;;
+            AUR_CHECKING) printf '%s' "正在检查" ;;
+            AUR_CHECK_FAIL) printf '%s' "错误：这个地址不能用，需要能访问 /rpc/v5、/packages.gz 和 git 克隆。没有保存。" ;;
+            AUR_SAVED) printf '%s' "AUR 地址已设为：" ;;
+            AUR_ENV_OVERRIDE) printf '%s' "注意：环境变量 SHORIN_PAC_AUR_URL 已设置，会覆盖这里的设置：" ;;
+            SHOW_AUR) printf '%s' "AUR 地址" ;;
             M_QUIT) printf '%s' "退出" ;;
             CURRENT) printf '%s' "当前：" ;;
             ON) printf '%s' "开" ;;
@@ -1227,6 +1240,19 @@ config_msg() {
             M_TEST) printf '%s' "Test the current provider" ;;
             M_SHOW) printf '%s' "Show current settings" ;;
             M_AI) printf '%s' "AI features" ;;
+            M_AUR) printf '%s' "AUR address" ;;
+            AUR_HEADER) printf '%s' "AUR address | Enter:select | Esc:back" ;;
+            AUR_OFFICIAL) printf '%s' "official" ;;
+            AUR_MIRROR) printf '%s' "mirror" ;;
+            AUR_CUSTOM) printf '%s' "Custom address..." ;;
+            AUR_CUSTOM_TAG) printf '%s' "custom" ;;
+            AUR_ASK_URL) printf '%s' "AUR address (e.g. https://vaur.butterfly.so): " ;;
+            AUR_BAD_URL) printf '%s' "Error: the address must start with http:// or https://." ;;
+            AUR_CHECKING) printf '%s' "Checking" ;;
+            AUR_CHECK_FAIL) printf '%s' "Error: this address does not work; it must serve /rpc/v5, /packages.gz and git clones. Not saved." ;;
+            AUR_SAVED) printf '%s' "AUR address set to:" ;;
+            AUR_ENV_OVERRIDE) printf '%s' "Note: SHORIN_PAC_AUR_URL is set and overrides this setting:" ;;
+            SHOW_AUR) printf '%s' "AUR address" ;;
             M_QUIT) printf '%s' "Quit" ;;
             CURRENT) printf '%s' "Current:" ;;
             ON) printf '%s' "on" ;;
@@ -1266,6 +1292,7 @@ config_show() {
     ai_resolve >/dev/null 2>&1 || true
     echo "${cyan}$(config_msg SHOW_AI)${reset}: $(ai_enabled && config_msg ON || config_msg OFF)"
     echo "${cyan}$(config_msg SHOW_SELECTED)${reset}: $(ai_describe_selection 2>/dev/null || echo '-')"
+    echo "${cyan}$(config_msg SHOW_AUR)${reset}: $(config_aur_current)${SHORIN_PAC_AUR_URL:+ (SHORIN_PAC_AUR_URL)}"
     echo "${cyan}$(config_msg SHOW_CUSTOM)${reset}: $(ai_config_get '[.providers[]? | .id + " (" + .protocol + ", " + (.models | join(", ")) + ")"] | join("; ")' | sed "s/^$/$(config_msg SHOW_NONE)/")"
     echo "${cyan}$(config_msg SHOW_CONFIG)${reset}: $AI_CONFIG_FILE"
 }
@@ -1336,6 +1363,90 @@ config_toggle() {
     ai_init
 }
 
+# ------------------------------------------------------------------------------
+# AUR 地址：存在 config.json 的 aur_url 里，空或没有就是官方。lib/aur.sh 读它；
+# 环境变量 SHORIN_PAC_AUR_URL 优先。包列表、RPC、git 克隆都从这一个地址派生。
+# ------------------------------------------------------------------------------
+
+CONFIG_AUR_OFFICIAL="https://aur.archlinux.org"
+# 菜单里列出的已知镜像（都实现了 packages.gz、/rpc/v5 和 git 克隆）
+CONFIG_AUR_MIRRORS=("https://vaur.butterfly.so")
+
+config_aur_saved() {
+    ai_config_get '.aur_url // empty'
+}
+
+config_aur_current() {
+    local url="${SHORIN_PAC_AUR_URL:-$(config_aur_saved)}"
+    url="${url:-$CONFIG_AUR_OFFICIAL}"
+    printf '%s' "${url%/}"
+}
+
+config_aur_check() {
+    # config_aur_check URL：这个地址是否提供 pac 要用的三样东西（返回码）
+    local url="$1"
+    curl -sf --max-time 20 -g "${url}/rpc/v5/info?arg[]=yay" 2>/dev/null \
+        | jq -e '.resultcount | type == "number"' >/dev/null 2>&1 || return 1
+    curl -sfI --max-time 20 "${url}/packages.gz" >/dev/null 2>&1 || return 1
+    GIT_TERMINAL_PROMPT=0 timeout 30 git ls-remote -- "${url}/yay.git" HEAD >/dev/null 2>&1 || return 1
+}
+
+config_aur_set() {
+    # config_aur_set URL|official：检查通过才保存；official / default / 空 恢复官方
+    local url="${1:-}"
+    case "$url" in
+        ""|official|default|off|reset) url="$CONFIG_AUR_OFFICIAL" ;;
+    esac
+    url="${url%/}"
+    if [[ ! "$url" =~ ^https?://[^[:space:]/]+(/[^[:space:]]*)?$ ]]; then
+        echo "$(config_msg AUR_BAD_URL)" >&2
+        return 1
+    fi
+    if [[ "$url" == "$CONFIG_AUR_OFFICIAL" ]]; then
+        ai_config_update 'del(.aur_url)'
+    else
+        echo -e "\033[90m$(config_msg AUR_CHECKING) ${url} ...\033[0m"
+        if ! config_aur_check "$url"; then
+            echo -e "\033[31m$(config_msg AUR_CHECK_FAIL)\033[0m" >&2
+            return 1
+        fi
+        ai_config_update '.aur_url = $u' --arg u "$url"
+    fi
+    echo -e "\033[32m$(config_msg AUR_SAVED)\033[0m $url"
+    if [[ -n "${SHORIN_PAC_AUR_URL:-}" ]]; then
+        echo -e "\033[33m$(config_msg AUR_ENV_OVERRIDE)\033[0m $SHORIN_PAC_AUR_URL"
+    fi
+}
+
+config_aur_menu() {
+    # fzf 里选：官方 / 已知镜像 / 自定义；当前的那项排第一
+    local current choice url m
+    local -a rows=()
+    current=$(config_aur_current)
+    rows+=("${CONFIG_AUR_OFFICIAL}	$(config_msg AUR_OFFICIAL)")
+    for m in "${CONFIG_AUR_MIRRORS[@]}"; do
+        rows+=("${m}	$(config_msg AUR_MIRROR)")
+    done
+    if [[ "$current" != "$CONFIG_AUR_OFFICIAL" ]] && ! printf '%s\n' "${CONFIG_AUR_MIRRORS[@]}" | grep -qxF -- "$current"; then
+        rows+=("${current}	$(config_msg AUR_CUSTOM_TAG)")
+    fi
+    rows+=("custom	$(config_msg AUR_CUSTOM)")
+    choice=$(printf '%s\n' "${rows[@]}" \
+        | awk -F'\t' -v cur="$current" '$1 == cur { print; next } { rest[++n] = $0 } END { for (i = 1; i <= n; i++) print rest[i] }' \
+        | awk -F'\t' -v cur="$current" '{ mark = ($1 == cur) ? "\033[32m● \033[0m" : "  "; shown = ($1 == "custom") ? $2 : $1 "  \033[90m" $2 "\033[0m"; printf "%s\t%s%s\n", $1, mark, shown }' \
+        | fzf --ansi --delimiter='\t' --with-nth=2.. --height=10 --layout=reverse --border --header "$(config_msg AUR_HEADER)" \
+        | cut -f1) || return 0
+    [[ -n "$choice" ]] || return 0
+    if [[ "$choice" == custom ]]; then
+        read -r -p "$(config_msg AUR_ASK_URL)" url || return 0
+        [[ -n "$url" ]] || return 0
+    else
+        url="$choice"
+    fi
+    [[ "${url%/}" == "$current" && -z "${SHORIN_PAC_AUR_URL:-}" ]] && return 0
+    config_aur_set "$url" || { read -r -p "$(config_msg PRESS_ENTER)" _ || true; }
+}
+
 config_test() {
     ai_resolve || return 1
     echo -e "\033[90m$(config_msg TEST_SENDING)\033[0m $(ai_describe_selection)"
@@ -1360,13 +1471,14 @@ config_menu() {
         choice=$(printf '%s\n' \
             "ai	$(config_msg M_AI)	$(config_msg CURRENT) $(ai_enabled && config_msg ON || config_msg OFF)" \
             "select	$(config_msg M_SELECT)	$(config_msg CURRENT) $(ai_describe_selection 2>/dev/null || echo -)" \
+            "aur	$(config_msg M_AUR)	$(config_msg CURRENT) $(config_aur_current)" \
             "add	$(config_msg M_ADD)	" \
             "remove	$(config_msg M_REMOVE)	" \
             "test	$(config_msg M_TEST)	" \
             "show	$(config_msg M_SHOW)	" \
             "quit	$(config_msg M_QUIT)	" \
             | awk -F'\t' '{ printf "%s\t%-28s \033[90m%s\033[0m\n", $1, $2, $3 }' \
-            | fzf --ansi --delimiter='\t' --with-nth=2.. --height=12 --layout=reverse --border --header "$(config_msg MENU_HEADER)" \
+            | fzf --ansi --delimiter='\t' --with-nth=2.. --height=13 --layout=reverse --border --header "$(config_msg MENU_HEADER)" \
             | cut -f1) || return 0
         case "$choice" in
             ai)
@@ -1380,6 +1492,7 @@ config_menu() {
                 fi
                 ;;
             select) ai_select_interactive || true ;;
+            aur) config_aur_menu || true ;;
             add) config_add || true ;;
             remove) config_remove || true ;;
             test) config_test || true; read -r -p "$(config_msg PRESS_ENTER)" _ || true ;;
@@ -1401,6 +1514,16 @@ config_main() {
         ai) config_toggle ai_enabled "${2:-}" ai ;;
         tools) config_toggle allow_tools "${2:-}" tools ;;
         miyu) config_toggle import_miyu "${2:-}" miyu ;;
+        aur)
+            # 带地址直接设置；不带时终端里弹菜单，否则（脚本里）打印当前地址
+            if [[ -n "${2:-}" ]]; then
+                config_aur_set "$2"
+            elif [[ -t 0 && -t 1 ]] && command -v fzf >/dev/null 2>&1; then
+                config_aur_menu
+            else
+                config_aur_current; echo
+            fi
+            ;;
         test) config_test ;;
         path) echo "$AI_CONFIG_FILE" ;;
         -h|--help|help)
@@ -1414,6 +1537,8 @@ pac config ai on|off       enable / disable all AI features / AI 功能总开关
 pac config tools on|off    read-only tools for pacr's leftover scan (AUR review never uses tools)
                            pacr 残留检测时 CLI 后端的只读工具（AUR 审查从不开工具）
 pac config miyu on|off     import providers from LiteMiyu and Miyu / 导入 LiteMiyu、Miyu 的供应商
+pac config aur [url|official]
+                           AUR address or mirror (packages list, RPC, git) / AUR 地址或镜像
 pac config test            send a test message / 发一条测试消息
 pac config path            print the config file path
 EOF

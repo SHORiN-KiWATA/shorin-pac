@@ -25,6 +25,7 @@ if [[ "${1:-}" == "--generate-list" ]]; then
     INSTALLED_LIST="$3"
     AUR_CACHE="$4"
     MSG_INSTALLED="$5"
+    AUR_URL="${6:-https://aur.archlinux.org}"
     CACHE_TIME=3600
 
     # FILENAME == ARGV[1] 而不是 FNR==NR：已安装列表为空时不会把数据行误读成已安装状态
@@ -103,7 +104,7 @@ if [[ "${1:-}" == "--generate-list" ]]; then
     if [[ "$NEED_UPDATE" == true ]]; then
         # 核心改进：先下载到临时文件，避免直接重定向清空旧缓存
         TEMP_AUR="${AUR_CACHE}.tmp"
-        if curl -sLf --connect-timeout 5 https://aur.archlinux.org/packages.gz | zcat > "$TEMP_AUR" 2>/dev/null; then
+        if curl -sLf --connect-timeout 5 "$AUR_URL/packages.gz" | zcat > "$TEMP_AUR" 2>/dev/null; then
             mv "$TEMP_AUR" "$AUR_CACHE"
         else
             rm -f "$TEMP_AUR"
@@ -253,6 +254,7 @@ if [[ "$IS_CHINESE_LOCALE" == true ]]; then
     MSG[OPT_CONFIG]="  config [子命令]       配置 AI 供应商与模型（pac config --help 查看子命令）"
     MSG[ENV]="环境变量："
     MSG[ENV_AI]="  SHORIN_PAC_AI=<供应商[:模型]>  等价于 --ai；持久配置请用 pac config"
+    MSG[ENV_AUR]="  SHORIN_PAC_AUR_URL=<地址>      本次使用的 AUR 地址或镜像；持久配置请用 pac config aur"
     MSG[FEAT]="功能特性："
     MSG[FEAT_1]="- 准确状态：显示 [已安装] 标记"
     MSG[FEAT_2]="- 视觉区分：蓝色(官方) 紫色(AUR) 青色(Flatpak)"
@@ -265,7 +267,7 @@ if [[ "$IS_CHINESE_LOCALE" == true ]]; then
     MSG[ERR_FZF]="错误：未找到 fzf，请先安装。"
     MSG[ERR_AUR_LIB]="错误：找不到 lib/aur.sh，安装可能不完整。"
     MSG[AUR_RESOLVING]=">> 解析 AUR 依赖："
-    MSG[AUR_ERR_RPC]="错误：连不上 AUR（aur.archlinux.org），查不到包信息。"
+    MSG[AUR_ERR_RPC]="错误：连不上 AUR（%s），查不到包信息。"
     MSG[AUR_ERR_NOT_FOUND]="错误：AUR 里找不到 %s。"
     MSG[AUR_ERR_CLONE]="错误：下载 %s 的构建文件失败（git clone 失败，或者 AUR 上已经没有这个包）。"
     MSG[AUR_ERR_NOT_IN_SRCINFO]="错误：%s 的 .SRCINFO 里没有 %s 这个包。"
@@ -356,6 +358,8 @@ if [[ "$IS_CHINESE_LOCALE" == true ]]; then
     MSG[TRUST_DETAIL]="上架 %s · %s 票"
     MSG[TRUST_ORPHAN]="目前无人维护"
     MSG[TRUST_NEW_COMMITTER]="最新提交者 %s 天前才出现"
+    MSG[TRUST_HISTORY_TRUNCATED]="git 历史不完整，看不出最近是否换人"
+    MSG[HISTORY_TRUNCATED]="注意：这个包的 git 历史不完整（AUR 镜像常见），本次审查看不到最近的改动，也判断不了最近是否换人。"
     MSG[AGE_DAYS]="%s 天"
     MSG[AGE_MONTHS]="%s 个月"
     MSG[AGE_YEARS]="%s 年多"
@@ -382,6 +386,7 @@ else
     MSG[OPT_CONFIG]="  config [subcommand]      Configure the AI provider and model (pac config --help)"
     MSG[ENV]="Environment:"
     MSG[ENV_AI]="  SHORIN_PAC_AI=<provider[:model]>  Same as --ai; use 'pac config' for a persistent choice"
+    MSG[ENV_AUR]="  SHORIN_PAC_AUR_URL=<url>          AUR address or mirror for this run; persist with 'pac config aur'"
     MSG[FEAT]="Features:"
     MSG[FEAT_1]="- Accurate status: [Installed] tag"
     MSG[FEAT_2]="- Visuals: Blue(Repo) Purple(AUR) Cyan(Flatpak)"
@@ -394,7 +399,7 @@ else
     MSG[ERR_FZF]="Error: fzf not found."
     MSG[ERR_AUR_LIB]="Error: lib/aur.sh not found; the installation may be incomplete."
     MSG[AUR_RESOLVING]=">> Resolving AUR dependencies:"
-    MSG[AUR_ERR_RPC]="Error: could not reach the AUR (aur.archlinux.org) for package information."
+    MSG[AUR_ERR_RPC]="Error: could not reach the AUR (%s) for package information."
     MSG[AUR_ERR_NOT_FOUND]="Error: %s was not found in the AUR."
     MSG[AUR_ERR_CLONE]="Error: could not download the build files of %s (git clone failed, or the package is gone from the AUR)."
     MSG[AUR_ERR_NOT_IN_SRCINFO]="Error: the .SRCINFO of %s has no package named %s."
@@ -485,6 +490,8 @@ else
     MSG[TRUST_DETAIL]="listed for %s · %s votes"
     MSG[TRUST_ORPHAN]="currently unmaintained"
     MSG[TRUST_NEW_COMMITTER]="latest committer first appeared %s days ago"
+    MSG[TRUST_HISTORY_TRUNCATED]="git history incomplete, cannot tell whether the maintainer changed recently"
+    MSG[HISTORY_TRUNCATED]="Note: this package's git history is incomplete (common with AUR mirrors); the review cannot see recent changes or tell whether the maintainer changed recently."
     MSG[AGE_DAYS]="%s days"
     MSG[AGE_MONTHS]="%s months"
     MSG[AGE_YEARS]="%s+ years"
@@ -518,6 +525,7 @@ ${MSG[OPT_CONFIG]}
 
 ${MSG[ENV]}
 ${MSG[ENV_AI]}
+${MSG[ENV_AUR]}
 
 Description:
   ${MSG[DESC]}
@@ -612,11 +620,28 @@ else
 fi | awk -v c=\"$(printf '\033[1;36m')\" -v r=\"$(printf '\033[0m')\" '$AWK_PREVIEW'
 "
 
+review_history_truncated() {
+    # review_history_truncated BUILD_DIR PKG AUR_RPC_JSON：git 历史是否被截断或重写（返回码）。
+    # 有的 AUR 镜像只给一个快照提交，这时最早的提交远晚于包的首次提交时间。
+    # 2015-06-08 之前上架的包，官方 git 历史从 AUR4 迁移那天开始，所以从那天起算。
+    local build_dir="$1" pkg="$2" rpc="$3" first oldest aur4=1433721600
+    [[ -e "$build_dir/.git/shallow" ]] && return 0
+    first=$(jq -r --arg pkg "$pkg" 'first(.results[] | select(.Name == $pkg)) | .FirstSubmitted // empty' <<< "$rpc" 2>/dev/null) || return 1
+    oldest=$(git -C "$build_dir" log --reverse --format='%at' -- . 2>/dev/null | head -n1) || return 1
+    [[ "$first" =~ ^[0-9]+$ && "$oldest" =~ ^[0-9]+$ ]] || return 1
+    (( first < aur4 )) && first=$aur4
+    (( oldest > first + 30 * 86400 ))
+}
+
 collect_aur_git_history() {
     local build_dir="$1"
     local history
     local commit_count
 
+    if [[ "${REVIEW_HISTORY_TRUNCATED:-false}" == true ]]; then
+        printf '%s' 'UNAVAILABLE: the AUR Git history is truncated or rewritten (its oldest commit is much newer than the package first submission, as served by some AUR mirrors); recent adoption and recent changes cannot be determined.'
+        return
+    fi
     if ! command -v git >/dev/null 2>&1 || \
         [[ "$(git -C "$build_dir" rev-parse --is-inside-work-tree 2>/dev/null || true)" != "true" ]]; then
         printf '%s' 'UNAVAILABLE: AUR Git history was not available; recent adoption cannot be determined.'
@@ -678,7 +703,9 @@ sanitize_terminal_output() {
 }
 
 collect_recent_changes() {
-    # collect_recent_changes BUILD_DIR：最近几次提交的完整 diff（有上限），不是 git 仓库时为空
+    # collect_recent_changes BUILD_DIR：最近几次提交的完整 diff（有上限），不是 git 仓库时为空。
+    # 历史被截断时也为空：那时的“最近一次提交”是整个包的快照，不是真正的改动。
+    [[ "${REVIEW_HISTORY_TRUNCATED:-false}" == true ]] && return 0
     git -C "$1" log -n "$REVIEW_RECENT_COMMITS" -p --no-color \
         --format='commit %H%nAuthor: %an <%ae>%nDate: %aI%n%n    %s%n' -- . 2>/dev/null |
         head -c "$REVIEW_MAX_RECENT_CHANGES_BYTES"
@@ -687,15 +714,18 @@ collect_recent_changes() {
 review_trust_context() {
     # review_trust_context BUILD_DIR PKG AUR_RPC_JSON：信任背景，由 pac 从 RPC 与 git 历史算出。
     #   weak   包不满 90 天，或最新提交者是较长历史里最近 60 天才出现的新人（接手投毒的典型窗口）
-    #   strong 包满一年且至少 50 票
-    #   normal 其余
+    #   strong 包满一年且至少 50 票，并且 git 历史完整
+    #   normal 其余（历史被截断时看不出有没有换人，最多到这一级）
     # 只看票数少不算弱：AUR 上绝大多数正常包的票数都很少。
     local build_dir="$1" pkg="$2" rpc="$3"
     local now first votes pop maint newest first_seen oldest age span seen=null new_author=false trust
+    local truncated="${REVIEW_HISTORY_TRUNCATED:-false}"
     now=$(date +%s)
     { read -r first; read -r votes; read -r pop; read -r maint; } < <(jq -r --arg pkg "$pkg" \
         'first(.results[] | select(.Name == $pkg)) | .FirstSubmitted, .NumVotes, .Popularity, (.Maintainer // "")' <<< "$rpc")
-    if newest=$(git -C "$build_dir" log -1 --format='%ae' -- . 2>/dev/null) && [[ -n "$newest" ]]; then
+    if [[ "$truncated" == true ]]; then
+        new_author=null
+    elif newest=$(git -C "$build_dir" log -1 --format='%ae' -- . 2>/dev/null) && [[ -n "$newest" ]]; then
         first_seen=$(git -C "$build_dir" log --reverse --format='%ae %at' -- . | awk -v e="$newest" '$1 == e { print $2; exit }')
         oldest=$(git -C "$build_dir" log --reverse --format='%at' -- . | head -n1)
         span=$(( (now - oldest) / 86400 ))
@@ -704,11 +734,13 @@ review_trust_context() {
     fi
     age=$(( (now - first) / 86400 ))
     if (( age < 90 )) || [[ "$new_author" == true ]]; then trust=weak
-    elif (( age >= 365 && votes >= 50 )); then trust=strong
+    elif (( age >= 365 && votes >= 50 )) && [[ "$truncated" != true ]]; then trust=strong
     else trust=normal; fi
     jq -nc --argjson age "$age" --argjson votes "$votes" --argjson pop "$pop" --arg maint "$maint" \
         --argjson new_author "$new_author" --argjson seen "$seen" --arg trust "$trust" \
+        --argjson truncated "$truncated" \
         '{package_age_days:$age, votes:$votes, popularity:$pop, orphan:($maint==""),
+          git_history_truncated:$truncated,
           newest_commit_author_is_new:$new_author, newest_author_first_seen_days_ago:$seen, trust:$trust}'
 }
 
@@ -770,19 +802,25 @@ build_review_dossier() {
     printf '\n'
 
     printf '$ curl --silent --show-error --fail --get --data-urlencode %q %q\n' \
-        "arg[]=${pkg}" 'https://aur.archlinux.org/rpc/v5/info'
+        "arg[]=${pkg}" "$AUR_URL/rpc/v5/info"
     if ! rpc_info=$(curl --silent --show-error --fail \
         --connect-timeout 10 --max-time 30 \
         --max-filesize "$REVIEW_MAX_DOSSIER_BYTES" \
         --get --data-urlencode "arg[]=${pkg}" \
-        "https://aur.archlinux.org/rpc/v5/info"); then
+        "$AUR_URL/rpc/v5/info"); then
         echo "${MSG[ERR_REVIEW_METADATA]}" >&2
         return 1
     fi
 
+    # 只保留 aurweb 官方 RPC 的字段：有的镜像会加上自己的字段（例如声称“已由某 AI 审查”），
+    # 这些不是 AUR 的数据，放进证据里只会干扰审查。
     if ! pretty_rpc=$(printf '%s' "$rpc_info" | jq -e --arg pkg "$pkg" '
         if (.results | type == "array") and any(.results[]; .Name == $pkg)
-        then .
+        then .results |= map(with_entries(select(.key | IN(
+            "ID","Name","PackageBaseID","PackageBase","Version","Description","URL","NumVotes",
+            "Popularity","OutOfDate","Maintainer","Submitter","CoMaintainers","FirstSubmitted",
+            "LastModified","URLPath","Depends","MakeDepends","CheckDepends","OptDepends",
+            "Conflicts","Provides","Replaces","Groups","License","Keywords"))))
         else error("AUR RPC did not return the selected package")
         end
     '); then
@@ -791,6 +829,12 @@ build_review_dossier() {
     fi
     printf '%s' "$pretty_rpc" | jq -r '.results[0] | "Maintainer=\(.Maintainer) Votes=\(.NumVotes) Popularity=\(.Popularity) OutOfDate=\(.OutOfDate) FirstSubmitted=\(.FirstSubmitted | todate) LastModified=\(.LastModified | todate)"' | sanitize_terminal_output | sed "s/^/${gray}/; s/\$/${reset}/"
     printf '\n'
+
+    REVIEW_HISTORY_TRUNCATED=false
+    if review_history_truncated "$build_dir" "$pkg" "$pretty_rpc"; then
+        REVIEW_HISTORY_TRUNCATED=true
+        echo -e "\033[33m${MSG[HISTORY_TRUNCATED]}\033[0m"
+    fi
 
     printf '$ git log --max-count=128 --format=<commit/time/author/subject> -- .\n'
     git_history=$(collect_aur_git_history "$build_dir")
@@ -1126,15 +1170,19 @@ review_why_label() {
 
 review_trust_label() {
     # review_trust_label SCORED_JSON：一行包的情况，只列事实，例如「上架 8 年多 · 1710 票」
-    local scored="$1" age votes orphan new_author seen out
-    { read -r age; read -r votes; read -r orphan; read -r new_author; read -r seen; } < <(jq -r \
-        '.trust_context | .package_age_days, .votes, .orphan, .newest_commit_author_is_new, .newest_author_first_seen_days_ago' "$scored")
+    local scored="$1" age votes orphan new_author seen truncated out
+    { read -r age; read -r votes; read -r orphan; read -r new_author; read -r seen; read -r truncated; } < <(jq -r \
+        '.trust_context | .package_age_days, .votes, .orphan, .newest_commit_author_is_new, .newest_author_first_seen_days_ago,
+         (.git_history_truncated // false)' "$scored")
     out=$(printf "${MSG[TRUST_DETAIL]}" "$(review_human_age "$age")" "$votes")
     if [[ "$orphan" == true ]]; then
         out+=" · ${MSG[TRUST_ORPHAN]}"
     fi
     if [[ "$new_author" == true ]]; then
         out+=" · $(printf "${MSG[TRUST_NEW_COMMITTER]}" "$seen")"
+    fi
+    if [[ "$truncated" == true ]]; then
+        out+=" · ${MSG[TRUST_HISTORY_TRUNCATED]}"
     fi
     printf '%s' "$out"
 }
@@ -1435,7 +1483,7 @@ run_upgrade() {
 
     echo -e "\n\033[35m${MSG[UPG_CHECKING]}\033[0m"
     if ! line=$(aur_outdated); then
-        echo "${MSG[AUR_ERR_RPC]}" >&2
+        printf "${MSG[AUR_ERR_RPC]}\n" "$AUR_URL" >&2
         exit 1
     fi
     [[ -n "$line" ]] && mapfile -t outdated <<< "$line"
@@ -1483,7 +1531,7 @@ fi
 
 # --- 8. 数据生成器 (后台运行) ---
 # 利用内部自调用作为守护进程生成初始列表
-"$SCRIPT_PATH" --generate-list "$FORCE_REFRESH" "$INSTALLED_LIST" "$AUR_CACHE" "${MSG[INSTALLED]}" > "$PIPE_FIFO" 2>/dev/null &
+"$SCRIPT_PATH" --generate-list "$FORCE_REFRESH" "$INSTALLED_LIST" "$AUR_CACHE" "${MSG[INSTALLED]}" "$AUR_URL" > "$PIPE_FIFO" 2>/dev/null &
 PID_GEN=$!
 
 # --- 9. 交互式 FZF 渲染 ---
@@ -1500,7 +1548,7 @@ if [[ "$HAS_FLATPAK" == true ]]; then
 fi
 
 # 构造安全的 reload 命令
-RELOAD_CMD=$(printf "%q " "$SCRIPT_PATH" --generate-list true "$INSTALLED_LIST" "$AUR_CACHE" "${MSG[INSTALLED]}")
+RELOAD_CMD=$(printf "%q " "$SCRIPT_PATH" --generate-list true "$INSTALLED_LIST" "$AUR_CACHE" "${MSG[INSTALLED]}" "$AUR_URL")
 
 set +e
 fzf --multi --ansi \

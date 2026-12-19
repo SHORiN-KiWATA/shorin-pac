@@ -40,7 +40,7 @@ pac config                  # 选择 AI 供应商和模型（可选，不配也�
 | `pacr --scan [关键词]`                 | 只检测并列出残留，不卸载不删除                                                                                            |
 | `pacr --clean` / `--no-clean` / `--rm` | 不询问直接检测 / 跳过检测 / 残留直接删除而不是进回收站                                                                    |
 | `pac --no-ai` / `pacr --no-ai`         | 本次不用 AI，见下面「关掉 AI」                                                                                            |
-| `pac config`                           | 配置 AI 供应商和模型（菜单）；也有 `select` / `show` / `set` / `add` / `remove` / `test` / `ai` / `tools` / `miyu` 子命令 |
+| `pac config`                           | 配置 AI 供应商和模型、AUR 地址（菜单）；也有 `select` / `show` / `set` / `add` / `remove` / `test` / `ai` / `tools` / `miyu` / `aur` 子命令 |
 
 ## AUR 包是怎么装的 / How AUR packages are installed
 
@@ -54,6 +54,8 @@ pac 不调用 paru 或 yay，而是自己完成解析、审查、构建和安装
 构建目录在 `~/.cache/shorin-pac/build/<pkgbase>`，每次都重新完整克隆，因为审查需要完整的 Git 历史，目录里也不能留有上次构建的文件。下载的源码按 pkgbase 缓存在 `~/.cache/shorin-pac/sources/`。如果你在 `makepkg.conf` 里设置了 `SRCDEST`，pac 会使用你的设置。
 
 `pac -u` 判断升级时只比较 AUR 上的版本号，所以 `-git` 这类包只有在 AUR 上的版本号变化时才会出现在升级列表里。`pacman.conf` 里 `IgnorePkg` 列出的包会被跳过。
+
+AUR 访问慢的话可以换成镜像：`pac config` 菜单里的「AUR 地址」，或者 `pac config aur https://vaur.butterfly.so`（`pac config aur official` 换回官方）。包列表、包信息和 git 克隆都会走这个地址。也可以用环境变量 `SHORIN_PAC_AUR_URL` 临时指定。
 
 pac 不能用 root 运行，因为 makepkg 不允许 root 构建，需要权限的步骤会调用 `sudo`。
 
