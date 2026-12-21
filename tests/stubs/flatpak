@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# 假 flatpak：安装和卸载只记录，查询一律为空
+case "${1:-}" in install|uninstall) echo "flatpak $*" >> "$STUB_LOG" ;; esac
+exit 0

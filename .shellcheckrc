@@ -1,0 +1,4 @@
+# 变量在 pac / pacr 和 lib 之间互相使用，单看一个文件会误报「没有用到」
+disable=SC2034
+# lib.sh 和 AI 库的路径在运行时才确定
+disable=SC1090,SC1091

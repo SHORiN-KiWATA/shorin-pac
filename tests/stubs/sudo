@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# 假 sudo：只记录，不执行；FAKE_SUDO_RC 是它的退出码
+echo "sudo $*" >> "$STUB_LOG"
+exit "${FAKE_SUDO_RC:-0}"

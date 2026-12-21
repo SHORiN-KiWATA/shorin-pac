@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# 假 fzf：读完候选，返回 FAKE_FZF 里写好的选择；没有写就当作按了 Esc
+cat > /dev/null
+[[ -n "${FAKE_FZF:-}" ]] || exit 130
+printf '%s\n' "$FAKE_FZF"

@@ -1,0 +1,26 @@
+name: 测试
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    timeout-minutes: 15
+    steps:
+      - name: 安装依赖
+        run: pacman -Syu --noconfirm --needed git jq fzf python shellcheck procps-ng
+      - uses: actions/checkout@v7
+      - name: 语法检查和测试
+        # pac 不能用 root 构建 AUR 包，所以换成普通用户
+        run: |
+          useradd -m tester
+          runuser -u tester -- tests/run.sh
+      - name: 真的构建、安装、升级、卸载
+        run: tests/real_install.sh

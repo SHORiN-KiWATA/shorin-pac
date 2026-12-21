@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# 假 makepkg：只记录在哪个目录构建，然后当作构建失败，后面的安装步骤不会进行
+echo "makepkg $* in ${PWD##*/}" >> "$STUB_LOG"
+exit 1
