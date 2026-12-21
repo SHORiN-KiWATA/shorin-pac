@@ -11,7 +11,8 @@ set -euo pipefail
 
 SCRIPT_PATH=$(readlink -f "$0" 2>/dev/null || realpath "$0" 2>/dev/null || echo "$0")
 SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
-export SHELL=$(grep -m 1 -E '^/.*/bash$' /etc/shells || echo "/bin/bash")
+SHELL=$(grep -m 1 -E '^/.*/bash$' /etc/shells || echo "/bin/bash")
+export SHELL
 
 # --- 1. 隐藏的内部调用：用于双轨并行生成/刷新数据 ---
 if [[ "${1:-}" == "--generate-data" ]]; then
@@ -216,6 +217,14 @@ while [[ $# -gt 0 ]]; do
         --ai-model)
             [[ -n "${2:-}" ]] || { echo "Error: --ai-model requires a model value." >&2; exit 1; }
             AI_MODEL_OVERRIDE="$2"; shift 2 ;;
+        --) shift; QUERY_ARGS+=("$@"); break ;;
+        -*)
+            if [[ "$IS_CHINESE_LOCALE" == true ]]; then
+                echo "错误：不认识的选项 $1。pacr --help 可以查看用法。" >&2
+            else
+                echo "Error: unknown option $1. See pacr --help." >&2
+            fi
+            exit 1 ;;
         *) QUERY_ARGS+=("$1"); shift ;;
     esac
 done
@@ -277,7 +286,9 @@ CLEAN_FLAG="${TMP_DIR}/clean-requested"
 cleanup() {
     rm -rf "$TMP_DIR"
 }
-trap cleanup EXIT INT TERM
+# 中断时要退出：只清理不退出的话，后面的步骤会接着运行，去读已经删掉的临时文件
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
 
 # ==============================================================================
 # 残留检测
@@ -473,7 +484,7 @@ enumerate_candidates() {
         done
     done
     # 共享目录里的单个文件
-    for root in .local/share/applications .config/autostart .local/share/icons/hicolor .local/share/pixmaps; do
+    for root in .local/share/applications .config/autostart .local/share/pixmaps; do
         [[ -d "$HOME/$root" ]] || continue
         while IFS= read -r entry; do
             if matched=$(path_matches_tokens "$entry"); then

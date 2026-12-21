@@ -24,7 +24,7 @@
 #   ai_enabled                    AI 功能总开关是否打开（返回码）
 #   ai_all_providers              NDJSON 输出所有可用供应商
 #   ai_resolve [provider:model]   解析当前选择，设置 AI_PROVIDER_ID / AI_MODEL / AI_PROVIDER_JSON
-#   ai_backend_has_tools          当前后端是否可用只读工具（返回码）
+#   ai_backend_has_tools          当前后端是否可用工具（返回码）
 #   ai_complete SYS USER OUT [WORKDIR]         纯文本补全
 #   ai_json_complete SYS USER OUT [WORKDIR] [JQ_CHECK]   补全 + 抽取 JSON + 校验（失败重试一次）
 #   ai_select_interactive         fzf 选择供应商/模型并写入配置
@@ -73,7 +73,6 @@ ai_msg() {
         case "$key" in
             THINKING) printf '%s' "AI 正在分析" ;;
             NO_PROVIDER) printf '%s' "未找到可用的 AI 供应商。请运行 pac config 配置，或安装 claude / codex / agy / opencode / litemiyu / miyu 之一。" ;;
-            USING) printf '%s' "使用 AI 供应商：" ;;
             AUTO_HINT) printf '%s' "（自动选择，可用 pac config 更改）" ;;
             ERR_DEPS) printf '%s' "错误：AI 功能需要 curl 和 jq。" ;;
             ERR_HTTP) printf '%s' "错误：AI 接口请求失败。" ;;
@@ -97,7 +96,6 @@ ai_msg() {
         case "$key" in
             THINKING) printf '%s' "AI is analyzing" ;;
             NO_PROVIDER) printf '%s' "No usable AI provider found. Run 'pac config', or install one of claude / codex / agy / opencode / litemiyu / miyu." ;;
-            USING) printf '%s' "AI provider:" ;;
             AUTO_HINT) printf '%s' "(auto-selected; change with pac config)" ;;
             ERR_DEPS) printf '%s' "Error: AI features require curl and jq." ;;
             ERR_HTTP) printf '%s' "Error: AI API request failed." ;;
@@ -160,8 +158,8 @@ ai_config_get() {
 ai_config_write() {
     # ai_config_write <完整 JSON 文本>
     local tmp="${AI_CONFIG_FILE}.tmp.$$"
-    printf '%s\n' "$1" | jq . > "$tmp" || { rm -f "$tmp"; return 1; }
-    chmod 600 "$tmp"
+    # 文件里有 API key，创建时就只给自己读写
+    (umask 077; printf '%s\n' "$1" | jq . > "$tmp") || { rm -f "$tmp"; return 1; }
     mv -f "$tmp" "$AI_CONFIG_FILE"
 }
 
@@ -612,6 +610,8 @@ ai_backend_has_tools() {
 # 心跳：长时间等待时每 10 秒在 stderr 打一行
 # ------------------------------------------------------------------------------
 ai_heartbeat_start() {
+    # AI_QUIET=true 时不打（pac 并行审查时自己显示进度）
+    [[ "${AI_QUIET:-false}" != true ]] || return 0
     local label="${1:-$(ai_msg THINKING)}"
     (
         trap 'exit 0' TERM INT
@@ -679,10 +679,11 @@ ai_opencode_session_id() {
 
 ai_http_post() {
     # ai_http_post URL BODY_FILE RESP_FILE HEADER...
+    # HEADER 里有 API key，从标准输入交给 curl（-H @-）：写进命令行参数的话，
+    # 本机其他用户用 ps 就能看到。
     local url="$1" body="$2" resp="$3"; shift 3
     local -a hdr=()
-    local h code ua='shorin-pac/1'
-    for h in "$@"; do hdr+=(-H "$h"); done
+    local code ua='shorin-pac/1'
     # 判定按端点：三条 HTTP 协议线都从这里出去，别处再加会漏。
     if ai_is_zen_endpoint "$url"; then
         ai_opencode_session_id
@@ -696,8 +697,8 @@ ai_http_post() {
         --max-filesize "$AI_MAX_OUTPUT_BYTES" \
         -H 'Content-Type: application/json' -H "Accept: ${AI_HTTP_ACCEPT:-application/json}" \
         --user-agent "$ua" \
-        "${hdr[@]}" --data-binary "@${body}" \
-        -o "$resp" -w '%{http_code}' "$url" 2>"${resp}.curlerr") || {
+        "${hdr[@]}" -H @- --data-binary "@${body}" \
+        -o "$resp" -w '%{http_code}' "$url" 2>"${resp}.curlerr" < <(printf '%s\n' "$@")) || {
         AI_LAST_ERROR="$(cat "${resp}.curlerr" 2>/dev/null)"
         return 1
     }
@@ -859,7 +860,8 @@ ai_http_report_failure() {
 # ------------------------------------------------------------------------------
 # CLI 后端
 # 约定：cwd = WORKDIR（AUR 构建目录 / 家目录），提示词从 stdin 或参数进，
-# 结果文本写到 OUT。工具只开只读。
+# 结果文本写到 OUT。AI_ALLOW_TOOLS 开和关时各后端实际给到什么工具并不一样，
+# README 的「AI 能用哪些工具」有一张表，改这里的参数时一起改。
 # ------------------------------------------------------------------------------
 
 ai_cli_run() {
@@ -1322,7 +1324,8 @@ config_add() {
     models_json='[]'
     if [[ "$proto" == openai-* ]]; then
         echo -e "\033[90m$(config_msg ADD_FETCH)\033[0m"
-        fetched=$(curl -sS --max-time 20 -H "Authorization: Bearer $(ai_resolve_key "$key")" "${url}/models" 2>/dev/null \
+        fetched=$(curl -sS --max-time 20 -H @- "${url}/models" 2>/dev/null \
+            < <(printf 'Authorization: Bearer %s\n' "$(ai_resolve_key "$key")") \
             | jq -r '.data[]?.id // empty' 2>/dev/null | sort -u || true)
         if [[ -n "$fetched" ]]; then
             chosen=$(printf '%s\n' "$fetched" | fzf --multi --height=60% --layout=reverse --border --header "$(config_msg ADD_MODELS_HEADER)" || true)
@@ -1333,8 +1336,9 @@ config_add() {
         read -r -p "$(config_msg ADD_MODELS_MANUAL)" chosen
         models_json=$(printf '%s' "$chosen" | tr ',' '\n' | sed 's/^ *//; s/ *$//' | grep -v '^$' | jq -R . | jq -s .)
     fi
-    ai_config_update '.providers += [{id:$id, display_name:$name, base_url:$url, protocol:$proto, api_key:$key, models:$models, default_model:($models[0] // "")}]' \
-        --arg id "$id" --arg name "$name" --arg url "$url" --arg proto "$proto" --arg key "$key" --argjson models "$models_json"
+    # key 用环境变量交给 jq，不进命令行参数
+    ADD_KEY="$key" ai_config_update '.providers += [{id:$id, display_name:$name, base_url:$url, protocol:$proto, api_key:env.ADD_KEY, models:$models, default_model:($models[0] // "")}]' \
+        --arg id "$id" --arg name "$name" --arg url "$url" --arg proto "$proto" --argjson models "$models_json"
     ai_config_update '.selected = {provider: $p, model: $m}' --arg p "$id" --arg m "$(jq -r '.[0] // ""' <<< "$models_json")"
     echo -e "\033[32m$(config_msg ADD_DONE)\033[0m $id"
 }
@@ -1534,8 +1538,8 @@ pac config show            show current settings / 查看当前配置
 pac config set <provider[:model]>
 pac config add | remove [id]
 pac config ai on|off       enable / disable all AI features / AI 功能总开关
-pac config tools on|off    read-only tools for pacr's leftover scan (AUR review never uses tools)
-                           pacr 残留检测时 CLI 后端的只读工具（AUR 审查从不开工具）
+pac config tools on|off    let CLI backends use tools in pacr's leftover scan (what they get differs, see README)
+                           pacr 残留检测时允许 CLI 后端使用工具（各后端的范围不同，见 README）
 pac config miyu on|off     import providers from LiteMiyu and Miyu / 导入 LiteMiyu、Miyu 的供应商
 pac config aur [url|official]
                            AUR address or mirror (packages list, RPC, git) / AUR 地址或镜像

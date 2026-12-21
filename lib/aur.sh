@@ -38,6 +38,8 @@ declare -A AUR_DECISION=()       # pkgbase → reviewed | unreviewed | skip
 AUR_BASE_LIST=()                 # pkgbase，按规划先后
 AUR_BASE_ORDER=()                # 构建顺序：被依赖的在前
 AUR_QUEUE=()
+declare -A AUR_BAD=()            # 装不了的 pkgbase → 1（依赖找不到、下载失败、循环依赖）
+AUR_UNRESOLVED=()                # 因此跳过的目标包名
 
 aur_gray() { printf '\033[90m%s\033[0m\n' "$*"; }
 
@@ -62,19 +64,19 @@ aur_curl() {
 }
 
 aur_rpc_info() {
-    # aur_rpc_info NAME... → stdout：所有结果合成的一个 JSON 数组
+    # aur_rpc_info NAME... → stdout：所有结果合成的一个 JSON 数组。
+    # 各批结果从标准输入交给 jq，不放进命令行参数：单个参数最长 128 KB，两百来个包就会超。
     local -a names=("$@") args=()
-    local out='[]' res name i
+    local out="" res name i
     for ((i = 0; i < ${#names[@]}; i += 100)); do
         args=()
         for name in "${names[@]:i:100}"; do
             args+=(--data-urlencode "arg[]=$name")
         done
         res=$(aur_curl --get "${args[@]}" "$AUR_URL/rpc/v5/info") || return 1
-        out=$(jq -ce --argjson acc "$out" \
-            'if .type == "error" then error(.error) else $acc + (.results // []) end' <<< "$res") || return 1
+        out+=$(jq -ce 'if .type == "error" then error(.error) else (.results // []) end' <<< "$res")$'\n' || return 1
     done
-    printf '%s\n' "$out"
+    jq -sc 'add // []' <<< "$out"
 }
 
 aur_rpc_provides() {
@@ -181,6 +183,7 @@ aur_reset_plan() {
     AUR_BASE_DIR=() AUR_BASE_NAMES=() AUR_BASE_EDGES=() AUR_BASE_REQBY=()
     AUR_BASE_VERSION=() AUR_BASE_REPO_DEPS=() AUR_DECISION=()
     AUR_BASE_LIST=() AUR_BASE_ORDER=() AUR_QUEUE=()
+    AUR_BAD=() AUR_UNRESOLVED=()
 }
 
 aur_clone() {
@@ -337,6 +340,7 @@ aur_expand() {
 }
 
 aur_toposort() {
+    # 排出构建顺序 AUR_BASE_ORDER；遇到循环依赖时把其中一个记进 AUR_BAD，返回 1
     AUR_BASE_ORDER=()
     local -A state=()
     local b
@@ -345,7 +349,7 @@ aur_toposort() {
         state[$v]=1
         for e in ${AUR_BASE_EDGES[$v]}; do
             case "${state[$e]:-0}" in
-                1) printf "${MSG[AUR_ERR_CYCLE]}\n" "$v" "$e" >&2; return 1 ;;
+                1) printf "${MSG[AUR_ERR_CYCLE]}\n" "$v" "$e" >&2; AUR_BAD[$v]=1; return 1 ;;
                 0) _aur_visit "$e" || return 1 ;;
             esac
         done
@@ -360,8 +364,44 @@ aur_toposort() {
     return 0
 }
 
+aur_prune_plan() {
+    # 从计划里去掉装不了的 pkgbase：AUR_BAD 里的、依赖它们的，以及只有它们才需要的依赖
+    local b e changed=true
+    local -a keep=() stack=()
+    local -A seen=()
+    while [[ "$changed" == true ]]; do
+        changed=false
+        for b in "${AUR_BASE_LIST[@]}"; do
+            [[ -z "${AUR_BAD[$b]:-}" ]] || continue
+            for e in ${AUR_BASE_EDGES[$b]}; do
+                if [[ -n "${AUR_BAD[$e]:-}" ]]; then
+                    AUR_BAD[$b]=1
+                    changed=true
+                    break
+                fi
+            done
+        done
+    done
+    # 从还能装的目标包出发，走得到的才留下
+    for b in "${AUR_BASE_LIST[@]}"; do
+        if [[ -z "${AUR_BAD[$b]:-}" ]] && aur_base_is_target "$b"; then stack+=("$b"); fi
+    done
+    while (( ${#stack[@]} )); do
+        b="${stack[-1]}"
+        unset 'stack[-1]'
+        [[ -z "${seen[$b]:-}" ]] || continue
+        seen[$b]=1
+        for e in ${AUR_BASE_EDGES[$b]}; do stack+=("$e"); done
+    done
+    for b in "${AUR_BASE_LIST[@]}"; do
+        if [[ -n "${seen[$b]:-}" ]]; then keep+=("$b"); fi
+    done
+    AUR_BASE_LIST=("${keep[@]}")
+}
+
 aur_resolve() {
-    # aur_resolve TARGET...：规划要装的所有 AUR 包（含 AUR 依赖），结果在 AUR_BASE_* 里
+    # aur_resolve TARGET...：规划要装的所有 AUR 包（含 AUR 依赖），结果在 AUR_BASE_* 里。
+    # 某个包解析不了时只跳过它和依赖它的包（记进 AUR_UNRESOLVED），一个都装不了才返回 1。
     local info name base qi=0
     aur_reset_plan
     echo -e "\n\033[35m${MSG[AUR_RESOLVING]}\033[0m $*"
@@ -373,16 +413,28 @@ aur_resolve() {
         base=$(jq -r --arg n "$name" 'first(.[] | select(.Name == $n) | .PackageBase) // empty' <<< "$info")
         if [[ -z "$base" ]]; then
             printf "${MSG[AUR_ERR_NOT_FOUND]}\n" "$name" >&2
-            return 1
+            continue
         fi
         AUR_IS_TARGET[$name]=1
-        aur_plan "$name" "$base" "" || return 1
+        aur_plan "$name" "$base" "" || true
     done
     while (( qi < ${#AUR_QUEUE[@]} )); do
-        aur_expand "${AUR_QUEUE[qi]}" || return 1
+        name="${AUR_QUEUE[qi]}"
+        aur_expand "$name" || AUR_BAD[${AUR_PKG_BASE[$name]}]=1
         qi=$((qi + 1))
     done
-    aur_toposort
+    aur_prune_plan
+    until aur_toposort; do aur_prune_plan; done
+
+    for name in "$@"; do
+        base="${AUR_PKG_BASE[$name]:-}"
+        if [[ -z "$base" || -n "${AUR_BAD[$base]:-}" ]]; then AUR_UNRESOLVED+=("$name"); fi
+    done
+    (( ${#AUR_BASE_LIST[@]} )) || return 1
+    if (( ${#AUR_UNRESOLVED[@]} )); then
+        printf "\033[33m${MSG[AUR_SKIP_UNRESOLVED]}\033[0m\n" "${AUR_UNRESOLVED[*]}"
+    fi
+    return 0
 }
 
 aur_base_is_target() {
@@ -510,6 +562,18 @@ aur_propagate_skips() {
     return 0
 }
 
+aur_drop_unneeded() {
+    # 已经没有要装的包需要它的依赖，就不构建了。按构建顺序倒着看：先定依赖它的包，再定它自己
+    local i b
+    for (( i = ${#AUR_BASE_ORDER[@]} - 1; i >= 0; i-- )); do
+        b="${AUR_BASE_ORDER[i]}"
+        case "${AUR_DECISION[$b]:-}" in
+            reviewed|unreviewed) aur_base_still_needed "$b" || AUR_DECISION[$b]=skip ;;
+        esac
+    done
+    return 0
+}
+
 # --- 构建与安装 ---
 
 aur_preflight() {
@@ -631,12 +695,12 @@ aur_build_all() {
     # 按构建顺序构建 AUR_DECISION 为 reviewed / unreviewed 的 pkgbase。
     # 先一次装好所有官方源依赖，最后把只在构建时用到、现在没人需要的包列出来问要不要卸。
     local b e before after repo_deps
-    local -a todo=() deps=() done_pkgs=() failed=() orphans=()
+    local -a todo=() deps=() done_pkgs=() failed=("${AUR_UNRESOLVED[@]}") orphans=()
     local -A failed_set=()
     for b in "${AUR_BASE_ORDER[@]}"; do
         case "${AUR_DECISION[$b]:-}" in reviewed|unreviewed) todo+=("$b") ;; esac
     done
-    (( ${#todo[@]} )) || return 0
+    (( ${#todo[@]} )) || return $(( ${#failed[@]} > 0 ))
 
     before=$(pacman -Qq | sort)
 

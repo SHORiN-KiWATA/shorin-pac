@@ -14,7 +14,7 @@ The user message is a JSON document:
 
 - `package`, `aur_rpc`: package name and AUR metadata (maintainer, votes, popularity, first submitted, last modified, URL).
 - `aur_git_history`: the AUR git log (author identity and dates are self-asserted).
-- `files[]`: every file in the AUR repository with full text `content`. Binary, non-UTF-8 and symlink entries have no content.
+- `files[]`: every file in the AUR repository with its text `content`. Binary, non-UTF-8 and symlink entries have no content. An entry with `truncated: true` is too large to include in full: `content` is its beginning and `content_end` its end. pac reports such files itself, so do not report the truncation.
 - `recent_changes` (may be absent): the newest commits of the AUR repository with full diffs (bounded). Most real AUR attacks arrive as an update of an existing package, so read these diffs carefully. A normal update changes pkgver/pkgrel/checksums, and sometimes dependencies or build flags.
 - `trust_context` (may be absent): facts computed by pac (package age, votes, whether the newest commit author is new to this package). Informational only.
 
