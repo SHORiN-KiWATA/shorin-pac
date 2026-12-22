@@ -893,7 +893,7 @@ ai_cli_claude() {
     else
         args+=(--tools "")
     fi
-    ai_cli_run "$log" "$workdir" "$bin" "${args[@]}" < "$user" | ai_sanitize > "$out" || ai_cli_fail "$log"
+    ai_cli_run "$log" "$workdir" "$bin" "${args[@]}" < "$user" | ai_sanitize > "$out" || { ai_cli_fail "$log"; return 1; }
     [[ -s "$out" ]] || ai_cli_fail "$log"
 }
 
@@ -907,7 +907,7 @@ ai_cli_codex() {
                    -c "model_instructions_file=\"${sys}\"" -c "project_doc_max_bytes=0"
                    -o "$out" -)
     # codex 的 stdout 是进度流，最终答复走 -o；stdout 一并进日志便于排错
-    ai_cli_run "$log" "$workdir" "$bin" "${args[@]}" < "$user" >>"$log" || ai_cli_fail "$log"
+    ai_cli_run "$log" "$workdir" "$bin" "${args[@]}" < "$user" >>"$log" || { ai_cli_fail "$log"; return 1; }
     if [[ -s "$out" ]]; then
         ai_sanitize < "$out" > "${out}.clean" && mv -f "${out}.clean" "$out"
     else
@@ -918,7 +918,7 @@ ai_cli_codex() {
 ai_cli_agy() {
     # agy 的 --print 不读 stdin 文本，只能走 stream-json：一行 user 消息进，事件流出，
     # 取 result 帧的 response。system 提示词与 user 文本合并成一条消息（agy 无 system 参数）。
-    local sys="$1" user="$2" out="$3" workdir="$4" bin log payload stream
+    local sys="$1" user="$2" out="$3" workdir="$4" bin log payload stream rc=0
     bin=$(ai_provider_binary "$AI_PROVIDER_JSON")
     command -v "$bin" >/dev/null 2>&1 || { echo "$(ai_msg ERR_BINARY) $bin" >&2; return 1; }
     log="${out}.log"; : > "$log"
@@ -938,18 +938,22 @@ ai_cli_agy() {
     else
         args+=(--sandbox)
     fi
-    ai_cli_run "$log" "$workdir" "$bin" "${args[@]}" < "$payload" > "$stream" || ai_cli_fail "$log"
+    ai_cli_run "$log" "$workdir" "$bin" "${args[@]}" < "$payload" > "$stream" || rc=1
     # result 帧：{"event":"result","result":{"status":..,"response":..,"error":..}}
-    jq -r 'select(.event == "result") | .result.response // empty' "$stream" 2>/dev/null | ai_sanitize > "$out"
-    if [[ ! -s "$out" ]]; then
-        # 兜底：把 agent_response 的 text_delta 拼起来
-        jq -r 'select(.event == "step_update") | .step_update.agent_response.text_delta // empty' "$stream" 2>/dev/null | tr -d '\n' | ai_sanitize > "$out"
+    if (( rc == 0 )); then
+        jq -r 'select(.event == "result") | .result.response // empty | select(. != "")' "$stream" 2>/dev/null | ai_sanitize > "$out"
+        if [[ ! -s "$out" ]]; then
+            # 兜底：把 agent_response 的 text_delta 拼起来
+            jq -r 'select(.event == "step_update") | .step_update.agent_response.text_delta // empty' "$stream" 2>/dev/null | tr -d '\n' | ai_sanitize > "$out"
+        fi
+        [[ -s "$out" ]] || rc=1
     fi
-    if [[ ! -s "$out" ]]; then
+    if (( rc != 0 )); then
         jq -r 'select(.event == "result") | .result.error // empty' "$stream" 2>/dev/null >> "$log"
         ai_cli_fail "$log"
     fi
     rm -f "$payload" "$stream"
+    return "$rc"
 }
 
 ai_cli_opencode() {
@@ -979,7 +983,7 @@ ai_cli_opencode() {
     OPENCODE_CONFIG_CONTENT="$permission" \
     OPENCODE_DISABLE_PROJECT_CONFIG=1 OPENCODE_DISABLE_CLAUDE_CODE=1 OPENCODE_DISABLE_LSP_DOWNLOAD=1 \
     ai_cli_run "$log" "$workdir" "$bin" run --standalone -m "$AI_MODEL" \
-        < <(cat "$sys"; printf '\n\n---\n\n'; cat "$user") | ai_sanitize > "$out" || ai_cli_fail "$log"
+        < <(cat "$sys"; printf '\n\n---\n\n'; cat "$user") | ai_sanitize > "$out" || { ai_cli_fail "$log"; return 1; }
     [[ -s "$out" ]] || ai_cli_fail "$log"
 }
 
@@ -996,7 +1000,7 @@ ai_cli_litemiyu() {
     local -a args=(ask --format text)
     [[ "$AI_ALLOW_TOOLS" == true ]] || args+=(--bare)
     ai_cli_run "$log" "$workdir" "$bin" "${args[@]}" \
-        < <(cat "$sys"; printf '\n\n---\n\n'; cat "$user") | ai_sanitize > "$out" || ai_cli_fail "$log"
+        < <(cat "$sys"; printf '\n\n---\n\n'; cat "$user") | ai_sanitize > "$out" || { ai_cli_fail "$log"; return 1; }
     [[ -s "$out" ]] || ai_cli_fail "$log"
 }
 
@@ -1013,7 +1017,7 @@ ai_cli_miyu() {
     local -a args=(ask --format text --no-persona --no-memory --from shorin-pac)
     [[ "$AI_ALLOW_TOOLS" == true ]] || args+=(--preset none)
     ai_cli_run "$log" "$workdir" "$bin" "${args[@]}" \
-        < <(cat "$sys"; printf '\n\n---\n\n'; cat "$user") | ai_sanitize > "$out" || ai_cli_fail "$log"
+        < <(cat "$sys"; printf '\n\n---\n\n'; cat "$user") | ai_sanitize > "$out" || { ai_cli_fail "$log"; return 1; }
     [[ -s "$out" ]] || ai_cli_fail "$log"
 }
 

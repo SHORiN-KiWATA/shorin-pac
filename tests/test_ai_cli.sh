@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# 命令行的 AI 后端：说到一半失败、超时、什么都没说时都算失败，不能把半截回答当成完整的
+source "$(dirname "$0")/lib.sh"
+source "$REPO_DIR/lib/shorin-pac.sh"
+
+# 假的 AI 命令：FAKE_SAY 是回答，FAKE_RC 是退出码，FAKE_SLEEP 是说完以后再等几秒
+cat > "$WORK/fake" <<'FAKE'
+#!/usr/bin/env bash
+cat > /dev/null
+out=""
+while (( $# )); do
+    case "$1" in
+        -o) out="$2"; shift ;;
+        --input-format) agy=yes ;;
+    esac
+    shift
+done
+if [[ -n "$out" ]]; then printf '%s' "$FAKE_SAY" > "$out"
+elif [[ -n "${agy:-}" ]]; then jq -nc --arg s "$FAKE_SAY" '{event: "result", result: {response: $s, error: "假的出错原因"}}'
+else printf '%s' "$FAKE_SAY"; fi
+echo "假的出错原因" >&2
+(( FAKE_SLEEP == 0 )) || exec sleep "$FAKE_SLEEP"
+exit "$FAKE_RC"
+FAKE
+chmod +x "$WORK/fake"
+printf '规则' > "$WORK/sys"
+printf '正文，结尾是中文😀' > "$WORK/user"
+AI_MODEL=m AI_ALLOW_TOOLS=false
+
+complete() { # complete <协议> <回答> <退出码> [说完以后等几秒]
+    AI_PROVIDER_JSON=$(jq -nc --arg p "$1" --arg b "$WORK/fake" '{id: "fake", protocol: $p, binary: $b}')
+    # 不用 $(…) 接：显示进度的后台进程还拿着它的那一头，要多等好几秒
+    FAKE_SAY="$2" FAKE_RC="$3" FAKE_SLEEP="${4:-0}" ai_complete "$WORK/sys" "$WORK/user" "$WORK/out" "$WORK" 2> "$WORK/err"; rc=$?
+    err=$(cat "$WORK/err"); said=$(cat "$WORK/out")
+}
+
+for proto in claude-code codex antigravity opencode litemiyu miyu; do
+    AI_CLI_TIMEOUT=20
+    complete "$proto" '完整的回答😀' 0
+    is "$proto：说完了，成功" "$rc $said" "0 完整的回答😀"
+    complete "$proto" '半截' 3
+    is "$proto：说到一半失败，算失败" "$rc" 1
+    is "$proto：失败的原因只显示一次" "$(grep -c '假的出错原因' <<< "$err")" "$(if [[ "$proto" == antigravity ]]; then echo 2; else echo 1; fi)"
+    complete "$proto" '' 0
+    is "$proto：什么都没说，算失败" "$rc" 1
+    AI_CLI_TIMEOUT=1
+    complete "$proto" '半截' 0 3
+    is "$proto：说到一半超时，算失败" "$rc" 1
+done
+is "不留下中间文件" "$(cd "$WORK" && ls out.payload out.stream 2>/dev/null)" ""
