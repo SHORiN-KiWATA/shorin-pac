@@ -74,6 +74,7 @@ PACKAGES = [
     package("sptest-nodep", depends=["sptest-does-not-exist"]),
     package("sptest-cycle1", depends=["sptest-cycle2"]),
     package("sptest-cycle2", depends=["sptest-cycle1"]),
+    package("yay"),  # pac config aur 用它检查一个地址能不能克隆
 ] + [package(f"sptest-slow{i}", delay=2.0) for i in range(1, 5)]
 BY_NAME = {p["name"]: p for p in PACKAGES}
 
@@ -136,19 +137,39 @@ class Handler(SimpleHTTPRequestHandler):
         url = urllib.parse.urlsplit(self.path)
         if url.path == "/packages.gz":
             return self.send(gzip.compress("".join(p["name"] + "\n" for p in PACKAGES).encode()), "application/gzip")
+        if url.path == "/ai/models":
+            if self.headers.get("Authorization") != "Bearer sk-shorin-pac-test-key":
+                self.send_response(401)
+                return self.end_headers()
+            return self.send({"data": [{"id": "m"}, {"id": "m2"}, {"id": "text-embedding-3"}]})
         if url.path == "/rpc/v5/info":
             names = urllib.parse.parse_qs(url.query).get("arg[]", [])
             results = [r for r in map(info, names) if r]
             return self.send({"version": 5, "type": "multiinfo", "resultcount": len(results), "results": results})
         if url.path.startswith("/rpc/v5/search/"):
-            return self.send({"version": 5, "type": "search", "resultcount": 0, "results": []})
+            results = []
+            if urllib.parse.parse_qs(url.query).get("by") == ["name-desc"]:
+                term = urllib.parse.unquote(url.path.rsplit("/", 1)[1])
+                results = [info(p["name"]) for p in PACKAGES if term in p["name"] + " shorin-pac test package"]
+            return self.send({"version": 5, "type": "search", "resultcount": len(results), "results": results})
         self.path = url.path
         return super().do_GET()
+
+    def do_HEAD(self):  # 换 AUR 地址之前的检查用 HEAD 看包列表在不在
+        if self.path == "/packages.gz":
+            self.send_response(200)
+            return self.end_headers()
+        return super().do_HEAD()
 
     def do_POST(self):
         global running
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         system, user = (m["content"] for m in body["messages"][:2])
+        if "Leftover" in system and "/.config/bash" in user:
+            home = os.environ["HOME"]
+            found = [{"path": f"{home}/.cache/bash", "confidence": "medium", "reason": "缓存"},
+                     {"path": f"{home}/.config/bash", "confidence": "high", "reason": "配置"}]
+            return self.send({"choices": [{"message": {"content": json.dumps({"leftovers": found, "notes": []}, ensure_ascii=False)}}]})
         if "Leftover" in system:
             time.sleep(30)
             return self.send({"choices": [{"message": {"content": '{"leftovers": [], "notes": []}'}}]})

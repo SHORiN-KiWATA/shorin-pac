@@ -5,13 +5,14 @@
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 rc=0
+logs=$(mktemp -d)
+pids=()
 if command -v shellcheck > /dev/null; then
-    shellcheck -S warning bin/pac bin/pacr lib/*.sh tests/*.sh tests/stubs/* && echo "shellcheck: 全部通过" || rc=1
+    { shellcheck -S warning bin/pac bin/pacr lib/*.sh tests/*.sh tests/stubs/* && echo "shellcheck: 全部通过"; } > "$logs/shellcheck" 2>&1 &
+    pids+=("$!")
 else
     echo "shellcheck: 没有安装，跳过"
 fi
-logs=$(mktemp -d)
-pids=()
 for t in tests/test_*.sh; do
     bash "$t" > "$logs/$(basename "$t")" 2>&1 &
     pids+=("$!")

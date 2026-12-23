@@ -38,7 +38,7 @@ is "AUR 依赖标记为作为依赖安装" "$(pacman -Qqd sptest-lib 2> /dev/nul
 select_aur sptest-clean sptest-nodep sptest-evil
 out=$(run "$REPO_DIR/bin/pac"); is "一批里有装不了的包，退出码是 1" "$?" 1
 is "能装的装上，高风险和解析失败的没有装" "$(installed sptest-clean sptest-nodep sptest-evil)" sptest-clean
-has "最后列出没有装上的包" "$out" ">> 没有装上： sptest-nodep"
+has "最后列出没有装上的包" "$out" ">> 未安装： sptest-nodep"
 
 # 先装一个旧版本，再用 pac -u 升级
 mkdir "$WORK/old"
@@ -50,6 +50,14 @@ PY
 is "旧版本已装" "$(pacman -Q sptest-binary 2> /dev/null)" "sptest-binary 0.5-1"
 out=$(run "$REPO_DIR/bin/pac" -u); is "pac -u" "$?" 0
 is "pac -u 之后是新版本" "$(pacman -Q sptest-binary 2> /dev/null)" "sptest-binary 1.0-1"
+
+# pacman 式的用法；没有人回答问题时（--noconfirm）也不会装上高风险的包
+"$REPO_DIR/bin/pac" -Rns --noconfirm sptest-clean > "$WORK/cli.log" 2>&1; is "pac -Rns" "$?:$(installed sptest-clean)" "0:"
+"$REPO_DIR/bin/pac" -Sy --noconfirm --needed tree sptest-clean sptest-evil >> "$WORK/cli.log" 2>&1 < /dev/null
+is "pac -S 同时装官方源和 AUR 的包" "$(installed tree sptest-clean sptest-evil)" "tree sptest-clean"
+[[ "$(installed sptest-clean)" ]] || bad "pac -S 的过程" "$(cat "$WORK/cli.log")"
+out=$("$REPO_DIR/bin/pac" -Syu --noconfirm 2>&1 < /dev/null); is "pac -Syu" "$?" 0
+has "pac -Syu 也检查 AUR" "$out" "AUR 软件包均为最新版本"
 
 FAKE_FZF='PKG: aur sptest-app 1.0-1' run "$REPO_DIR/bin/pacr" --no-clean > "$WORK/pacr.log"
 is "pacr 卸载时连同不再需要的依赖" "$(installed sptest-app sptest-lib)" ""

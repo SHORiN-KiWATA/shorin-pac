@@ -27,6 +27,7 @@ if [[ "${1:-}" == "--generate-list" ]]; then
     AUR_CACHE="$4"
     MSG_INSTALLED="$5"
     AUR_URL="${6:-https://aur.archlinux.org}"
+    AUR_ONLY="${7:-false}"
     CACHE_TIME=3600
 
     # FILENAME == ARGV[1] 而不是 FNR==NR：已安装列表为空时不会把数据行误读成已安装状态
@@ -68,14 +69,14 @@ if [[ "${1:-}" == "--generate-list" ]]; then
     # 1. 优先输出本地已安装包的状态列表（确保界面立刻有反应）
     pacman -Qq > "$INSTALLED_LIST" || true
 
-    # 2. 官方源数据
-    pacman -Sl | awk -v c='\033[34m' -v ci='\033[32m' -v r='\033[0m' \
+    # 2. 官方源数据（--check 只列 AUR，跳过 2 和 3）
+    [[ "$AUR_ONLY" == true ]] || pacman -Sl | awk -v c='\033[34m' -v ci='\033[32m' -v r='\033[0m' \
         -v label="$MSG_INSTALLED" \
         "$AWK_CMD" "$INSTALLED_LIST" -
 
     # 3. Flatpak 数据（检测到 flatpak 才出现；没有 remote 或取不到数据时静默跳过）
     #    优先用本地 AppStream 缓存秒开；缓存为空或 --refresh / Ctrl+R 时实时拉取
-    if command -v flatpak >/dev/null 2>&1; then
+    if [[ "$AUR_ONLY" != true ]] && command -v flatpak >/dev/null 2>&1; then
         FLATPAK_INSTALLED="${INSTALLED_LIST}.flatpak"
         flatpak list --app --columns=application > "$FLATPAK_INSTALLED" 2>/dev/null || true
 
@@ -133,6 +134,18 @@ QUERY_ARGS=()
 NO_AI=false            # --no-ai：本次不碰 AI，等价于把 pac config 里的总开关临时关掉
 AI_SPEC=""             # --ai <provider[:model]>，也可用环境变量 SHORIN_PAC_AI
 AI_MODEL_OVERRIDE=""   # --ai-model <model>：只换当前供应商下的模型
+NOCONFIRM=false        # --noconfirm：每个问题都取默认回答，所以中、高风险的包不会装
+OPT_AUR_URL=""         # --aururl <地址>：本次用的 AUR 地址，加 --save 就存下来
+OPT_AUR_RPC=""         # --aurrpcurl <地址>：为了照搬 yay 的命令，只接受 <AUR 地址>/rpc
+SAVE=false
+# 带 pacman 操作时用（pac -S、pac -Qu……），见 run_pacman_cli
+PACMAN_OP=""           # S Q R U F D T V 之一；空的就是平常的 TUI
+OP_FLAGS=""            # 跟在操作后面的短选项字母，例如 -Syu 的 yu
+OP_OPTS=()             # 原样交给 pacman 的长选项
+ONLY=""                # --aur / -a、--repo：只处理 AUR 或者官方源
+NEEDED=false
+AUR_IGNORE=()          # --ignore：升级时跳过的 AUR 包
+AUR_ASDEPS=false
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/shorin-pac"
 REVIEW_MAX_FILES=128
 REVIEW_MAX_GIT_HISTORY_BYTES=$((64 * 1024))
@@ -140,7 +153,7 @@ REVIEW_MAX_FILE_BYTES=$((128 * 1024))
 REVIEW_MAX_TOTAL_BYTES=$((512 * 1024))
 # 超过上面两个上限的附带文件（例如内核的 config）只取开头和结尾各这么多
 REVIEW_EXCERPT_BYTES=$((16 * 1024))
-# 同时审查几个包；公共 key 容易被限流，固定一个一个来
+# 同时审查几个包
 REVIEW_JOBS=4
 REVIEW_MAX_DOSSIER_BYTES=$((1024 * 1024))
 # 证据里附上最近几次提交的完整 diff：AUR 投毒几乎都是以一次“更新”进来的，
@@ -181,8 +194,91 @@ if [[ "${1:-}" == "config" ]]; then
 fi
 
 # --- 2. 参数解析 ---
-while [[ $# -gt 0 ]]; do
+# 参数里有 -S、-Q、-R 这样的操作，就按 pacman / yay / paru 的用法解析
+for arg in "$@"; do
+    [[ "$arg" != -- ]] || break
+    if [[ "$arg" =~ ^-[A-Za-z]*([SQRUFDTV])[A-Za-z]*$ ]]; then
+        PACMAN_OP="${BASH_REMATCH[1]}"
+        break
+    fi
+done
+
+pacman_arg() {
+    # 带操作时的一个参数：短选项字母进 OP_FLAGS，长选项进 OP_OPTS，目标进 QUERY_ARGS，用掉几个参数写进 USED。
+    # 两种用法通用的选项返回 1，交给下面的循环。
+    USED=1
     case "$1" in
+        --|--no-ai|--ai|--ai-model|--aururl|--aururl=*|--aurrpcurl|--aurrpcurl=*|--save|--noconfirm) return 1 ;;
+        --aur) ONLY=aur ;;
+        --repo) ONLY=repo ;;
+        # 有短写法的长选项换成短的，后面只用判断字母
+        --refresh) OP_FLAGS+=y ;;
+        --sysupgrade|--upgrades) OP_FLAGS+=u ;;
+        --search) OP_FLAGS+=s ;;
+        --info) OP_FLAGS+=i ;;
+        --clean) OP_FLAGS+=c ;;
+        --downloadonly) OP_FLAGS+=w ;;
+        --print) OP_FLAGS+=p ;;
+        --list) OP_FLAGS+=l ;;
+        --groups) OP_FLAGS+=g ;;
+        --quiet) OP_FLAGS+=q ;;
+        --check) OP_FLAGS+=k ;;
+        --help) OP_FLAGS+=h ;;
+        --ignore=*) OP_OPTS+=("$1"); IFS=, read -r -a USED_LIST <<< "${1#*=}"; AUR_IGNORE+=("${USED_LIST[@]}") ;;
+        --ignore|--ignoregroup|--assume-installed|--overwrite|--print-format|--color|--config|--arch|--dbpath|--root|\
+            --sysroot|--cachedir|--hookdir|--gpgdir|--logfile|-b|-r)
+            if [[ $# -lt 2 ]]; then OP_OPTS+=("$1"); return 0; fi
+            OP_OPTS+=("$1" "$2")
+            USED=2
+            if [[ "$1" == --ignore ]]; then IFS=, read -r -a USED_LIST <<< "$2"; AUR_IGNORE+=("${USED_LIST[@]}"); fi
+            ;;
+        --*)
+            [[ "$1" != --needed ]] || NEEDED=true
+            [[ "$1" != --asdeps ]] || AUR_ASDEPS=true
+            OP_OPTS+=("$1")
+            ;;
+        -?*)
+            local flags="${1#-}"
+            flags="${flags/"$PACMAN_OP"/}"
+            # yay / paru 的 -a（-Qua、-Sua）就是 --aur；pacman 的 -S 和 -Q 没有这个字母
+            if [[ "$PACMAN_OP" == [SQ] && "$flags" == *a* ]]; then ONLY=aur; flags="${flags//a/}"; fi
+            OP_FLAGS+="$flags"
+            ;;
+        *) QUERY_ARGS+=("$1") ;;
+    esac
+    return 0
+}
+
+usage_error() {
+    # usage_error 中文 英文：参数有误时退出
+    if [[ "$IS_CHINESE_LOCALE" == true ]]; then echo "错误：$1" >&2; else echo "Error: $2" >&2; fi
+    exit 1
+}
+
+while [[ $# -gt 0 ]]; do
+    if [[ -n "$PACMAN_OP" ]] && pacman_arg "$@"; then
+        shift "$USED"
+        continue
+    fi
+    case "$1" in
+        --aururl=*|--aurrpcurl=*)
+            set -- "${1%%=*}" "${1#*=}" "${@:2}"
+            ;;
+        --aururl|--aurrpcurl)
+            if [[ -z "${2:-}" ]]; then
+                usage_error "$1 需要一个参数。" "$1 requires an argument."
+            fi
+            if [[ "$1" == --aururl ]]; then OPT_AUR_URL="${2%/}"; else OPT_AUR_RPC="$2"; fi
+            shift 2
+            ;;
+        --save)
+            SAVE=true
+            shift
+            ;;
+        --noconfirm)
+            NOCONFIRM=true
+            shift
+            ;;
         --help|-h)
             SHOW_HELP=true
             shift
@@ -210,16 +306,14 @@ while [[ $# -gt 0 ]]; do
             ;;
         --ai)
             if [[ -z "${2:-}" ]]; then
-                echo "Error: --ai requires <provider[:model]>." >&2
-                exit 1
+                usage_error "--ai 需要一个参数。" "--ai requires an argument."
             fi
             AI_SPEC="$2"
             shift 2
             ;;
         --ai-model)
             if [[ -z "${2:-}" ]]; then
-                echo "Error: --ai-model requires a model value." >&2
-                exit 1
+                usage_error "--ai-model 需要一个参数。" "--ai-model requires an argument."
             fi
             AI_MODEL_OVERRIDE="$2"
             shift 2
@@ -230,12 +324,7 @@ while [[ $# -gt 0 ]]; do
             break
             ;;
         -*)
-            if [[ "$IS_CHINESE_LOCALE" == true ]]; then
-                echo "错误：不认识的选项 $1。升级系统用 pac -u，pac --help 可以查看用法。" >&2
-            else
-                echo "Error: unknown option $1. Use pac -u to upgrade the system; see pac --help." >&2
-            fi
-            exit 1
+            usage_error "无效的选项 $1，请运行 pac --help 查看用法。" "invalid option $1. See pac --help."
             ;;
         *)
             QUERY_ARGS+=("$1")
@@ -246,322 +335,375 @@ done
 
 # --check 就是「只做 AI 审查」，--no-ai 把审查关掉，两个一起给等于什么都不做
 if [[ "$CHECK_ONLY" == true && "$NO_AI" == true ]]; then
-    echo "Error: --check and --no-ai contradict each other." >&2
-    exit 1
+    usage_error "--check 不能与 --no-ai 一起使用。" "--check cannot be used with --no-ai."
 fi
 if [[ "$CHECK_ONLY" == true && "$UPGRADE" == true ]]; then
-    echo "Error: --check and --upgrade cannot be combined." >&2
-    exit 1
+    usage_error "--check 不能与 --upgrade 一起使用。" "--check cannot be used with --upgrade."
 fi
 
 # --- 3. 本地化多语言字典 (使用安全的关联数组) ---
 declare -A MSG
 if [[ "$IS_CHINESE_LOCALE" == true ]]; then
-    MSG[DESC]="模糊搜索并安装软件包 (支持官方源、AUR 与 Flatpak)。"
+    MSG[DESC]="搜索并安装软件包，支持软件库、AUR 和 Flatpak。"
     MSG[OPTS]="选项："
-    MSG[OPT_HELP]="  --help, -h    显示此帮助信息并退出"
-    MSG[OPT_REFRESH]="  --refresh, -y 强制刷新 AUR 缓存与 Flatpak 应用列表"
-    MSG[OPT_CHECK]="  --check, -c   仅审查 AUR 包，不安装"
-    MSG[OPT_AI]="  --ai <供应商[:模型]>  本次使用指定的 AI 供应商/模型 (例：--ai claude-code:sonnet)"
-    MSG[OPT_AI_MODEL]="  --ai-model <模型>     只更换当前供应商下的模型"
-    MSG[OPT_NO_AI]="  --no-ai       本次关闭 AI：不审查 AUR，构建每个包之前先问你（持久关闭用 pac config ai off）"
-    MSG[OPT_CONFIG]="  config [子命令]       配置 AI 供应商与模型（pac config --help 查看子命令）"
+    MSG[OPT_HELP]="  -h, --help             显示此帮助信息"
+    MSG[OPT_REFRESH]="  -y, --refresh          刷新 AUR 和 Flatpak 软件包列表"
+    MSG[OPT_CHECK]="  -c, --check            仅审查 AUR 软件包，不安装"
+    MSG[OPT_AI]="  --ai <供应商[:模型]>   指定本次使用的 AI 供应商和模型"
+    MSG[OPT_AI_MODEL]="  --ai-model <模型>      指定本次使用的模型"
+    MSG[OPT_NO_AI]="  --no-ai                本次禁用 AI 功能"
+    MSG[OPT_CONFIG]="  config                 配置 AI 供应商和 AUR 地址"
     MSG[ENV]="环境变量："
-    MSG[ENV_AI]="  SHORIN_PAC_AI=<供应商[:模型]>  等价于 --ai；持久配置请用 pac config"
-    MSG[ENV_AUR]="  SHORIN_PAC_AUR_URL=<地址>      本次使用的 AUR 地址或镜像；持久配置请用 pac config aur"
-    MSG[FEAT]="功能特性："
-    MSG[FEAT_1]="- 准确状态：显示 [已安装] 标记"
-    MSG[FEAT_2]="- 视觉区分：蓝色(官方) 紫色(AUR) 青色(Flatpak)"
-    MSG[FEAT_3]="- 自带 AUR 构建：不需要 paru / yay，AUR 依赖也逐个审查后再构建"
-    MSG[FEAT_4]="- 快捷刷新：fzf 界面内按 Ctrl+R 强制重载并拉取最新缓存"
-    MSG[FEAT_5]="- AI 审查：AUR 包安装前用你配置的 AI 供应商审查 PKGBUILD 与附带文件"
-    MSG[FEAT_6]="- Flatpak：检测到 flatpak 时同屏搜索并安装 Flatpak 应用"
-    MSG[OPT_UPGRADE]="  --upgrade, -u 升级系统：先 pacman -Syu，再升级有新版本的 AUR 包（同样先审查）"
-    MSG[EX]="示例："
-    MSG[ERR_FZF]="错误：未找到 fzf，请先安装。"
-    MSG[ERR_AUR_LIB]="错误：找不到 lib/aur.sh，安装可能不完整。"
-    MSG[AUR_RESOLVING]=">> 解析 AUR 依赖："
-    MSG[AUR_ERR_RPC]="错误：连不上 AUR（%s），查不到包信息。"
-    MSG[AUR_ERR_NOT_FOUND]="错误：AUR 里找不到 %s。"
-    MSG[AUR_ERR_CLONE]="错误：下载 %s 的构建文件失败（git clone 失败，或者 AUR 上已经没有这个包）。"
-    MSG[AUR_ERR_NOT_IN_SRCINFO]="错误：%s 的 .SRCINFO 里没有 %s 这个包。"
-    MSG[AUR_ERR_DEP_NOT_FOUND]="错误：找不到依赖 %s（%s 需要它），官方源和 AUR 里都没有能满足它的包。"
-    MSG[AUR_ERR_CYCLE]="错误：AUR 包 %s 和 %s 互相依赖，没法决定构建顺序。"
-    MSG[AUR_PROVIDER_ASK]="AUR 里有多个包能满足 %s（%s 需要它）："
-    MSG[AUR_PROVIDER_PROMPT]="选哪一个？[1] "
-    MSG[AUR_VOTES]="票数"
-    MSG[AUR_PLAN_TITLE]=">> AUR 构建"
-    MSG[AUR_PLAN_REPO]=">> 官方源依赖"
-    MSG[AUR_SKIP_UNRESOLVED]="跳过 %s（原因见上面的错误），继续处理其他包。"
-    MSG[AUR_NEEDED_BY]="%s（%s 需要）"
-    MSG[AUR_SKIP_DEP]="跳过 %s：它依赖的 %s 不装或没装上。"
-    MSG[AUR_MANUAL_ASK]="AI 已关闭。构建并安装 %s？[Y/n/v]（v：先看 PKGBUILD 等构建文件）"
-    MSG[AUR_INSTALL_REPO_DEPS]=">> 安装官方源里的依赖："
-    MSG[AUR_REPO_DEPS_FAIL]="错误：官方源依赖安装失败，没有构建任何 AUR 包。"
-    MSG[AUR_BUILDING]=">> 构建 %s"
-    MSG[AUR_BUILD_FAIL]="构建 %s 失败。"
-    MSG[AUR_PKG_MISSING]="构建完成，但没有找到 %s 的安装包文件。"
-    MSG[AUR_INSTALL_FAIL]="安装 %s 失败。"
-    MSG[AUR_PGP_ASK]="%s 的源码带 PGP 签名，本机缺少用来校验的这些公钥："
-    MSG[AUR_PGP_PROMPT]="现在用 gpg --recv-keys 导入？[Y/n] "
-    MSG[AUR_PGP_FAIL]="导入公钥失败。"
+    MSG[ENV_AI]="  SHORIN_PAC_AI          等同于 --ai"
+    MSG[ENV_AUR]="  SHORIN_PAC_AUR_URL     等同于 --aururl"
+    MSG[OPT_UPGRADE]="  -u, --upgrade          升级所有软件包，包括 AUR"
+    MSG[OPT_NOCONFIRM]="  --noconfirm            不询问确认，不安装中、高风险的 AUR 软件包"
+    MSG[OPT_AURURL]="  --aururl <地址>        指定本次使用的 AUR 地址"
+    MSG[CLI]="软件包操作（与 pacman 相同，包括 AUR）："
+    MSG[CLI_SYU]="  -Syu                   升级所有软件包"
+    MSG[CLI_S]="  -S <软件包>            安装软件包"
+    MSG[CLI_SS]="  -Ss <关键词>           搜索软件包"
+    MSG[CLI_SI]="  -Si <软件包>           查看软件包信息"
+    MSG[CLI_QU]="  -Qu                    列出可升级的软件包"
+    MSG[CLI_SC]="  -Sc, -Scc              清理缓存"
+    MSG[ERR_FZF]="错误：未找到 fzf，请运行 sudo pacman -S fzf 安装。"
+    MSG[ERR_AUR_URL]="错误：AUR 地址必须以 http:// 或 https:// 开头。"
+    MSG[ERR_AUR_RPC]="错误：--aurrpcurl 必须为 %s/rpc。"
+    MSG[ERR_SAVE]="错误：--save 必须与 --aururl 一起使用。"
+    MSG[ERR_ONLY_AUR]="错误：--aur 不适用于此操作。"
+    MSG[AUR_NOT_ON_MIRROR]="当前使用镜像 %s，此软件包可能未被收录，或因安全问题已被移除。"
+    MSG[AUR_SEARCH_FAIL]="错误：AUR 搜索失败：%s"
+    MSG[AUR_CLEAN_EMPTY]="AUR 缓存为空。"
+    MSG[AUR_CLEAN_LIST]="AUR 缓存："
+    MSG[AUR_CLEAN_ASK]="是否删除以上缓存（%s）？[Y/n] "
+    MSG[AUR_UP_TO_DATE]="%s 已是最新版本，跳过。"
+    MSG[ERR_AUR_LIB]="错误：未找到 lib/aur.sh，请重新安装 shorin-pac。"
+    MSG[AUR_RESOLVING]=">> 正在解析 AUR 依赖："
+    MSG[AUR_ERR_RPC]="错误：无法连接 AUR（%s）。"
+    MSG[AUR_ERR_NOT_FOUND]="错误：未找到 AUR 软件包 %s。"
+    MSG[AUR_ERR_CLONE]="错误：无法下载 %s 的构建文件。"
+    MSG[AUR_ERR_NOT_IN_SRCINFO]="错误：%s 的 .SRCINFO 中没有软件包 %s。"
+    MSG[AUR_ERR_DEP_NOT_FOUND]="错误：未找到依赖 %s（%s 需要）。"
+    MSG[AUR_ERR_CYCLE]="错误：%s 与 %s 存在循环依赖，无法构建。"
+    MSG[AUR_PROVIDER_ASK]="多个 AUR 软件包可提供 %s（%s 需要）："
+    MSG[AUR_PROVIDER_PROMPT]="请输入编号（默认=1）："
+    MSG[AUR_VOTES]="得票"
+    MSG[AUR_PLAN_TITLE]=">> AUR 软件包"
+    MSG[AUR_PLAN_REPO]=">> 软件库依赖"
+    MSG[AUR_SKIP_UNRESOLVED]="已跳过 %s，继续处理其他软件包。"
+    MSG[AUR_NEEDED_BY]="%s（%s 的依赖）"
+    MSG[AUR_SKIP_DEP]="已跳过 %s：依赖 %s 未安装。"
+    MSG[AUR_MANUAL_ASK]="是否构建并安装 %s？[Y/n/v]（v：查看构建文件）"
+    MSG[AUR_INSTALL_REPO_DEPS]=">> 正在安装软件库依赖："
+    MSG[AUR_REPO_DEPS_FAIL]="错误：无法安装软件库依赖，已取消构建。"
+    MSG[AUR_BUILDING]=">> 正在构建 %s"
+    MSG[AUR_BUILD_FAIL]="错误：无法构建 %s。"
+    MSG[AUR_PKG_MISSING]="错误：构建已完成，但未找到 %s 的软件包文件。"
+    MSG[AUR_INSTALL_FAIL]="错误：无法安装 %s。"
+    MSG[AUR_PGP_ASK]="校验 %s 的源码需要以下 PGP 公钥："
+    MSG[AUR_PGP_PROMPT]="是否导入？[Y/n] "
+    MSG[AUR_PGP_FAIL]="错误：无法导入 PGP 公钥。"
     MSG[AUR_DONE]=">> 已安装："
-    MSG[AUR_FAILED]=">> 没有装上："
-    MSG[AUR_CLEANUP]=">> 这些包只在构建时用到，现在没有别的包需要它们，可以卸掉："
-    MSG[AUR_ERR_ROOT]="错误：不能用 root 构建 AUR 包（makepkg 不允许）。请用普通用户运行 pac，需要权限时会调用 sudo。"
-    MSG[AUR_ERR_NO_GIT]="错误：找不到 git，下载 AUR 构建文件需要它。请先执行：sudo pacman -S git"
-    MSG[AUR_ASK_BASE_DEVEL]="构建 AUR 包需要 base-devel，本机还没有安装。现在安装？[Y/n] "
-    MSG[AUR_PREVIEW_LABELS]='{"repo":"仓库","name":"名字","base":"包基础","version":"版本","desc":"描述","url":"上游 URL","aur_url":"AUR 页面","license":"软件许可","provides":"提供","depends":"依赖于","makedepends":"编译依赖","optdepends":"可选依赖","conflicts":"冲突","maintainer":"维护者","orphan":"（无人维护）","votes":"票数","popularity":"热度","first":"首次提交","modified":"最后修改","outofdate":"过期标记"}'
-    MSG[UPG_REPO]=">> 升级官方源的包："
-    MSG[UPG_REPO_FAIL]="pacman -Syu 没有完成，先不升级 AUR 包。"
-    MSG[UPG_CHECKING]=">> 检查 AUR 包有没有新版本……"
-    MSG[UPG_NONE]="AUR 包都已经是最新版本。"
-    MSG[UPG_LIST]=">> 这些 AUR 包有新版本："
-    MSG[UPG_ASK]="升级哪些？[Y/n/s]（Y 全部，s 自己挑） "
-    MSG[UPG_PICK_HEADER]="Tab:勾选/取消 | Enter:确认 | Esc:不升级 | 已全部预选"
-    MSG[UPG_VCS_NOTE]="提示：-git 这类包只在 AUR 上的版本号变了时才会出现在这里。"
+    MSG[AUR_FAILED]=">> 未安装："
+    MSG[AUR_CLEANUP]=">> 以下构建依赖已不再需要："
+    MSG[AUR_ERR_ROOT]="错误：无法以 root 身份构建 AUR 软件包，请使用普通用户运行。"
+    MSG[AUR_ERR_NO_GIT]="错误：未找到 git，请运行 sudo pacman -S git 安装。"
+    MSG[AUR_ASK_BASE_DEVEL]="构建 AUR 软件包需要 base-devel，是否安装？[Y/n] "
+    MSG[AUR_PREVIEW_LABELS]='{"repo":"软件库","name":"名字","base":"包基础","version":"版本","desc":"描述","url":"URL","aur_url":"AUR URL","license":"软件许可","provides":"提供","depends":"依赖于","makedepends":"构建依赖","optdepends":"可选依赖","conflicts":"与它冲突","maintainer":"维护者","orphan":"无","votes":"得票","popularity":"受欢迎度","first":"首次提交","modified":"最后修改","outofdate":"过期"}'
+    MSG[UPG_REPO]=">> 正在升级软件库中的软件包："
+    MSG[UPG_REPO_FAIL]="错误：系统升级未完成，已跳过 AUR 软件包。"
+    MSG[UPG_CHECKING]=">> 正在检查 AUR 软件包更新……"
+    MSG[UPG_NONE]="AUR 软件包均为最新版本。"
+    MSG[UPG_LIST]=">> 可升级的 AUR 软件包："
+    MSG[UPG_ASK]="是否全部升级？[Y/n/s]（s：选择软件包） "
+    MSG[UPG_PICK_HEADER]="Tab:选择 | Enter:确认 | Esc:取消"
+    MSG[UPG_VCS_NOTE]="注意：-git 等开发版软件包仅在 AUR 版本号变化时列出。"
     MSG[INSTALLED]="[已安装]"
-    MSG[INSTALLING]=">> 准备安装："
-    MSG[INSTALLING_FPK]=">> 准备安装 (Flatpak)："
-    MSG[HEADER]="Tab:多选 | Enter:安装 | Ctrl+R:强制刷新 | Esc:退出"
-    MSG[HEADER_CHECK]="Tab:多选 | Enter:审查 | Ctrl+R:强制刷新 | Esc:退出"
-    MSG[STEP_FAILED]="这一步没有完成，继续处理选中的其他软件。"
-    MSG[EXEC]="> 正在执行: "
-    MSG[HINT]="如需重试或记录，可复制以下命令："
-    MSG[REVIEWING_AUR]=">> 正在审查 %s 个 AUR 包"
+    MSG[INSTALLING]=">> 正在安装："
+    MSG[INSTALLING_FPK]=">> 正在安装 Flatpak 应用："
+    MSG[HEADER]="Tab:多选 | Enter:安装 | Ctrl+R:刷新 | Esc:退出"
+    MSG[HEADER_CHECK]="Tab:多选 | Enter:审查 | Ctrl+R:刷新 | Esc:退出"
+    MSG[STEP_FAILED]="此步骤未完成，继续安装其余软件包。"
+    MSG[EXEC]="> 执行："
+    MSG[HINT]="如需重试，请运行："
+    MSG[REVIEWING_AUR]=">> 正在审查 %s 个 AUR 软件包"
     MSG[REVIEW_FAILED_SHORT]="审查失败"
     MSG[REVIEW_ASK_TITLE]="AUR 安全审查"
-    MSG[REVIEW_ASK_BODY]="检测到 %s 个 AUR 包：%s"
-    MSG[REVIEW_ASK_HINT]="AUR 包可能存在风险，建议审查；输入 m 更换 AI 供应商/模型。"
+    MSG[REVIEW_ASK_BODY]="%s 个 AUR 软件包：%s"
+    MSG[REVIEW_ASK_HINT]="AUR 软件包由用户上传，可能存在安全风险，建议审查后再安装。"
     MSG[REVIEW_MODEL]="当前 AI：%s"
-    MSG[REVIEW_ASK_PROMPT]="进行审查? [Y/n/m] "
-    MSG[AI_UNAVAILABLE]="AI 审查不可用（未找到可用供应商）。运行 pac config 配置，或安装 claude / codex / agy / opencode / litemiyu / miyu 之一。"
-    MSG[AI_UNAVAILABLE_SHORT]="AI 审查不可用，无法审查此包。"
-    MSG[AI_OFF]="AI 功能已关闭，不审查 AUR 包，构建每个包之前会先问你。"
-    MSG[AI_OFF_CHECK]="AI 功能已关闭（pac config ai on 可重新打开），--check 无事可做。"
-    MSG[REVIEW_ASK_PROMPT_NOAI]="不审查直接安装? [y/N] "
+    MSG[REVIEW_ASK_PROMPT]="是否审查？[Y/n/m]（m：配置供应商和模型） "
+    MSG[AI_UNAVAILABLE]="未找到可用的 AI 供应商，请运行 pac config 配置。"
+    MSG[AI_UNAVAILABLE_SHORT]="无法进行 AI 审查。"
+    MSG[AI_OFF]="AI 功能已关闭，构建前需手动确认。"
+    MSG[AI_OFF_CHECK]="AI 功能已关闭，无法审查。请运行 pac config ai on 启用。"
+    MSG[REVIEW_ASK_PROMPT_NOAI]="是否跳过审查并安装？[y/N] "
     MSG[INSTALL_RISK_LOW]="🟢低风险"
     MSG[INSTALL_RISK_MEDIUM]="🟡中风险"
     MSG[INSTALL_RISK_HIGH]="🔴高风险"
-    MSG[INSTALL_ONE]="安装 %s？[Y/n] "
-    MSG[INSTALL_ANYWAY]="仍然安装 %s？[y/N] "
-    MSG[INSTALL_LOW_ALL]="安装这 %s 个？[Y/n/s]（s：逐个选择） "
-    MSG[LOW_COUNT]="%s 个包"
+    MSG[INSTALL_ONE]="是否安装 %s？[Y/n] "
+    MSG[INSTALL_ANYWAY]="是否仍要安装 %s？[y/N] "
+    MSG[INSTALL_LOW_ALL]="是否安装以上 %s 个软件包？[Y/n/s]（s：逐个选择） "
+    MSG[LOW_COUNT]="%s 个软件包"
     MSG[RISK_LOW]="低风险"
     MSG[RISK_MEDIUM]="中风险"
     MSG[RISK_HIGH]="高风险"
-    MSG[RECOMMEND_CONTINUE]="建议可继续安装"
+    MSG[RECOMMEND_CONTINUE]="可以安装"
     MSG[RECOMMEND_CAUTION]="建议谨慎安装"
-    MSG[RECOMMEND_CANCEL]="建议取消安装"
-    MSG[WHY_MALICIOUS]="发现了恶意操作"
-    MSG[WHY_MULTIPLE_SUSPICIOUS]="有多处可疑的地方"
-    MSG[WHY_SUSPICIOUS_WEAK_TRUST]="有可疑的地方，而且%s"
-    MSG[WHY_ONE_SUSPICIOUS]="有一处可疑的地方，建议先核实再装"
-    MSG[WHY_HYGIENE_WEAK_TRUST]="没发现可疑的地方，但%s，而且%s"
-    MSG[WHY_UNPINNED_FETCH]="没发现可疑的地方，但构建时会联网下载没锁定版本的依赖，这部分代码没法提前检查"
-    MSG[WHY_PARTIAL_REVIEW]="看过的部分没发现可疑的地方，但有文件太大，没有看全"
-    MSG[WHY_HYGIENE_ONLY]="没发现可疑的地方；只是%s"
-    MSG[WHY_NO_FINDINGS]="没发现可疑的地方"
-    MSG[SPOT_BINARY_REPACK]="装的是预编译好的程序，里面的代码没法逐行检查"
-    MSG[SPOT_UNPINNED_BUILD_FETCH]="构建时会联网下载没锁定版本的依赖"
-    MSG[SPOT_WEAK_INTEGRITY]="下载文件的校验比较弱"
-    MSG[SPOT_SYSTEM_CHANGE]="安装时会改动系统设置"
-    MSG[SPOT_PARTIAL_REVIEW]="有文件太大，没有看全"
-    MSG[SPOT_OTHER]="有些内容没法完全检查"
+    MSG[RECOMMEND_CANCEL]="不建议安装"
+    MSG[WHY_MALICIOUS]="检测到恶意行为"
+    MSG[WHY_MULTIPLE_SUSPICIOUS]="存在多处可疑内容"
+    MSG[WHY_SUSPICIOUS_WEAK_TRUST]="存在可疑内容，且%s"
+    MSG[WHY_ONE_SUSPICIOUS]="存在一处可疑内容，请核实后再安装"
+    MSG[WHY_HYGIENE_WEAK_TRUST]="未发现可疑内容，但%s，且%s"
+    MSG[WHY_UNPINNED_FETCH]="未发现可疑内容，但构建时会下载未锁定版本的依赖，无法提前审查"
+    MSG[WHY_PARTIAL_REVIEW]="未发现可疑内容，但部分文件过大，未完整审查"
+    MSG[WHY_HYGIENE_ONLY]="未发现可疑内容；%s"
+    MSG[WHY_NO_FINDINGS]="未发现可疑内容"
+    MSG[SPOT_BINARY_REPACK]="包含预编译程序，无法审查其源代码"
+    MSG[SPOT_UNPINNED_BUILD_FETCH]="构建时会下载未锁定版本的依赖"
+    MSG[SPOT_WEAK_INTEGRITY]="下载文件的完整性校验较弱"
+    MSG[SPOT_SYSTEM_CHANGE]="安装时会修改系统设置"
+    MSG[SPOT_PARTIAL_REVIEW]="部分文件过大，未完整审查"
+    MSG[SPOT_OTHER]="部分内容无法审查"
     MSG[LIST_SEP]="，"
     MSG[COLON]="："
-    MSG[WEAK_NEW_PACKAGE]="这个包才上架 %s"
-    MSG[WEAK_NEW_COMMITTER]="最近的改动来自一个 %s 天前才出现的新提交者"
-    MSG[TRUST_DETAIL]="上架 %s · %s 票"
-    MSG[TRUST_ORPHAN]="目前无人维护"
-    MSG[TRUST_NEW_COMMITTER]="最新提交者 %s 天前才出现"
-    MSG[TRUST_HISTORY_TRUNCATED]="git 历史不完整（AUR 镜像常见），看不到最近的改动，也看不出最近是否换人"
+    MSG[WEAK_NEW_PACKAGE]="软件包于 %s前首次提交"
+    MSG[WEAK_NEW_COMMITTER]="最近的提交者于 %s 天前首次出现"
+    MSG[TRUST_DETAIL]="%s前首次提交 · %s 票"
+    MSG[TRUST_ORPHAN]="无人维护"
+    MSG[TRUST_NEW_COMMITTER]="最近的提交者于 %s 天前首次出现"
+    MSG[TRUST_HISTORY_TRUNCATED]="Git 历史不完整，无法检查近期改动和提交者变化"
     MSG[AGE_DAYS]="%s 天"
     MSG[AGE_MONTHS]="%s 个月"
-    MSG[AGE_YEARS]="%s 年多"
-    MSG[FINDING_UNVERIFIED]="（AI 引用的这行在文件里找不到，可能是它看错了，不算数）"
-    MSG[PARTIAL_FILES]="文件太大，只审查了开头和结尾"
-    MSG[SRCINFO_MISMATCH]="实际下载地址 %s 没有出现在 AUR 网页展示的信息（.SRCINFO）里，真实来源可能被刻意藏起来了"
-    MSG[SKIPPED]="已跳过安装："
-    MSG[CHECK_SKIP_REPO]="仅审查模式会跳过非 AUR 包："
-    MSG[CHECK_DONE]="审查完成，未执行安装。"
-    MSG[CHECK_FAILED]="AUR 审查存在失败项，未执行安装。"
-    MSG[ERR_AI_LIB]="错误：找不到共享库 lib/shorin-pac.sh，安装可能不完整。"
-    MSG[ERR_REVIEW_METADATA]="错误：无法完整收集 AUR 元数据。"
-    MSG[ERR_REVIEW_FILES]="错误：无法完整收集待审查的 AUR 文件。"
+    MSG[AGE_YEARS]="%s 年"
+    MSG[FINDING_UNVERIFIED]="（文件中未找到此引用，不计入风险评级）"
+    MSG[PARTIAL_FILES]="文件过大，仅审查开头和结尾"
+    MSG[SRCINFO_MISMATCH]="下载地址 %s 未在 .SRCINFO 中声明，实际来源可能被隐藏"
+    MSG[SKIPPED]="已跳过："
+    MSG[CHECK_DONE]="审查完成。"
+    MSG[CHECK_FAILED]="错误：部分软件包审查失败。"
+    MSG[ERR_AI_LIB]="错误：未找到 lib/shorin-pac.sh，请重新安装 shorin-pac。"
+    MSG[ERR_REVIEW_METADATA]="错误：无法获取完整的 AUR 元数据。"
+    MSG[ERR_REVIEW_FILES]="错误：无法读取全部构建文件。"
+    MSG[OPT_SAVE]="  --save                 保存 --aururl 指定的地址"
+    MSG[CLI_ONLY]="  --aur, --repo          仅处理 AUR 或软件库"
+    MSG[CLI_REST]="  -R -U -Q -F -D -T      由 pacman 执行"
+    MSG[USAGE]="用法：pac [选项] [关键词]"
 else
-    MSG[DESC]="Fuzzy search & install packages (Repo + AUR + Flatpak)."
+    MSG[DESC]="Search and install packages from the repos, the AUR and Flatpak."
     MSG[OPTS]="Options:"
-    MSG[OPT_HELP]="  --help, -h    Show this help and exit"
-    MSG[OPT_REFRESH]="  --refresh, -y Force refresh AUR cache and Flatpak app list"
-    MSG[OPT_CHECK]="  --check, -c   Review AUR packages only; do not install"
-    MSG[OPT_AI]="  --ai <provider[:model]>  Use this AI provider/model for this run (e.g. --ai claude-code:sonnet)"
-    MSG[OPT_AI_MODEL]="  --ai-model <model>       Only switch the model of the current provider"
-    MSG[OPT_NO_AI]="  --no-ai       Disable AI for this run: no AUR review, pac asks before each build instead (persist with 'pac config ai off')"
-    MSG[OPT_CONFIG]="  config [subcommand]      Configure the AI provider and model (pac config --help)"
+    MSG[OPT_HELP]="  -h, --help             Show this help"
+    MSG[OPT_REFRESH]="  -y, --refresh          Refresh the AUR and Flatpak package lists"
+    MSG[OPT_CHECK]="  -c, --check            Review AUR packages without installing"
+    MSG[OPT_AI]="  --ai <provider[:model]>
+                         AI provider and model for this run"
+    MSG[OPT_AI_MODEL]="  --ai-model <model>     AI model for this run"
+    MSG[OPT_NO_AI]="  --no-ai                Disable AI for this run"
+    MSG[OPT_CONFIG]="  config                 Configure the AI provider and the AUR address"
     MSG[ENV]="Environment:"
-    MSG[ENV_AI]="  SHORIN_PAC_AI=<provider[:model]>  Same as --ai; use 'pac config' for a persistent choice"
-    MSG[ENV_AUR]="  SHORIN_PAC_AUR_URL=<url>          AUR address or mirror for this run; persist with 'pac config aur'"
-    MSG[FEAT]="Features:"
-    MSG[FEAT_1]="- Accurate status: [Installed] tag"
-    MSG[FEAT_2]="- Visuals: Blue(Repo) Purple(AUR) Cyan(Flatpak)"
-    MSG[FEAT_3]="- Built-in AUR builds: no paru / yay needed; AUR dependencies are reviewed one by one too"
-    MSG[FEAT_4]="- Quick Refresh: Press Ctrl+R in TUI to force refresh"
-    MSG[FEAT_5]="- AI review: PKGBUILD and companion files are reviewed by your configured AI provider before an AUR install"
-    MSG[FEAT_6]="- Flatpak: when flatpak is available, search & install Flatpak apps in the same TUI"
-    MSG[OPT_UPGRADE]="  --upgrade, -u Upgrade the system: pacman -Syu, then AUR packages with new versions (reviewed first)"
-    MSG[EX]="Example:"
-    MSG[ERR_FZF]="Error: fzf not found."
-    MSG[ERR_AUR_LIB]="Error: lib/aur.sh not found; the installation may be incomplete."
+    MSG[ENV_AI]="  SHORIN_PAC_AI          Same as --ai"
+    MSG[ENV_AUR]="  SHORIN_PAC_AUR_URL     Same as --aururl"
+    MSG[OPT_UPGRADE]="  -u, --upgrade          Upgrade all packages, including the AUR"
+    MSG[OPT_NOCONFIRM]="  --noconfirm            Do not ask for confirmation; skip medium and high risk AUR packages"
+    MSG[OPT_AURURL]="  --aururl <url>         AUR address for this run"
+    MSG[CLI]="Package operations (same as pacman, including the AUR):"
+    MSG[CLI_SYU]="  -Syu                   Upgrade all packages"
+    MSG[CLI_S]="  -S <package>           Install packages"
+    MSG[CLI_SS]="  -Ss <term>             Search packages"
+    MSG[CLI_SI]="  -Si <package>          Show package information"
+    MSG[CLI_QU]="  -Qu                    List available upgrades"
+    MSG[CLI_SC]="  -Sc, -Scc              Clean caches"
+    MSG[ERR_FZF]="Error: fzf not found. Install it with: sudo pacman -S fzf"
+    MSG[ERR_AUR_URL]="Error: the AUR address must start with http:// or https://."
+    MSG[ERR_AUR_RPC]="Error: --aurrpcurl must be %s/rpc."
+    MSG[ERR_SAVE]="Error: --save requires --aururl."
+    MSG[ERR_ONLY_AUR]="Error: --aur does not apply to this operation."
+    MSG[AUR_NOT_ON_MIRROR]="Using the mirror %s. It may not carry this package, or may have removed it for security reasons."
+    MSG[AUR_SEARCH_FAIL]="Error: AUR search failed: %s"
+    MSG[AUR_CLEAN_EMPTY]="The AUR cache is empty."
+    MSG[AUR_CLEAN_LIST]="AUR cache:"
+    MSG[AUR_CLEAN_ASK]="Delete the cache above (%s)? [Y/n] "
+    MSG[AUR_UP_TO_DATE]="%s is up to date -- skipping."
+    MSG[ERR_AUR_LIB]="Error: lib/aur.sh not found. Reinstall shorin-pac."
     MSG[AUR_RESOLVING]=">> Resolving AUR dependencies:"
-    MSG[AUR_ERR_RPC]="Error: could not reach the AUR (%s) for package information."
-    MSG[AUR_ERR_NOT_FOUND]="Error: %s was not found in the AUR."
-    MSG[AUR_ERR_CLONE]="Error: could not download the build files of %s (git clone failed, or the package is gone from the AUR)."
+    MSG[AUR_ERR_RPC]="Error: could not connect to the AUR (%s)."
+    MSG[AUR_ERR_NOT_FOUND]="Error: AUR package %s not found."
+    MSG[AUR_ERR_CLONE]="Error: could not download the build files of %s."
     MSG[AUR_ERR_NOT_IN_SRCINFO]="Error: the .SRCINFO of %s has no package named %s."
-    MSG[AUR_ERR_DEP_NOT_FOUND]="Error: dependency %s (needed by %s) is not satisfied by any repo or AUR package."
-    MSG[AUR_ERR_CYCLE]="Error: AUR packages %s and %s depend on each other; no build order exists."
-    MSG[AUR_PROVIDER_ASK]="Several AUR packages satisfy %s (needed by %s):"
-    MSG[AUR_PROVIDER_PROMPT]="Which one? [1] "
+    MSG[AUR_ERR_DEP_NOT_FOUND]="Error: dependency %s (required by %s) not found."
+    MSG[AUR_ERR_CYCLE]="Error: %s and %s depend on each other and cannot be built."
+    MSG[AUR_PROVIDER_ASK]="Several AUR packages provide %s (required by %s):"
+    MSG[AUR_PROVIDER_PROMPT]="Enter a number (default=1): "
     MSG[AUR_VOTES]="votes"
-    MSG[AUR_PLAN_TITLE]=">> AUR builds"
+    MSG[AUR_PLAN_TITLE]=">> AUR packages"
     MSG[AUR_PLAN_REPO]=">> Repo dependencies"
-    MSG[AUR_SKIP_UNRESOLVED]="Skipping %s (see the error above); continuing with the other packages."
-    MSG[AUR_NEEDED_BY]="%s (needed by %s)"
-    MSG[AUR_SKIP_DEP]="Skipping %s: its dependency %s is not being installed or failed."
-    MSG[AUR_MANUAL_ASK]="AI is off. Build and install %s? [Y/n/v] (v: view the PKGBUILD and other build files first)"
+    MSG[AUR_SKIP_UNRESOLVED]="Skipped %s; continuing with the other packages."
+    MSG[AUR_NEEDED_BY]="%s (required by %s)"
+    MSG[AUR_SKIP_DEP]="Skipped %s: dependency %s is not installed."
+    MSG[AUR_MANUAL_ASK]="Build and install %s? [Y/n/v] (v: view the build files)"
     MSG[AUR_INSTALL_REPO_DEPS]=">> Installing repo dependencies:"
-    MSG[AUR_REPO_DEPS_FAIL]="Error: installing repo dependencies failed; no AUR package was built."
+    MSG[AUR_REPO_DEPS_FAIL]="Error: could not install the repo dependencies. The build was cancelled."
     MSG[AUR_BUILDING]=">> Building %s"
-    MSG[AUR_BUILD_FAIL]="Building %s failed."
-    MSG[AUR_PKG_MISSING]="The build finished, but the package files of %s were not found."
-    MSG[AUR_INSTALL_FAIL]="Installing %s failed."
-    MSG[AUR_PGP_ASK]="The sources of %s are PGP-signed, and these keys needed to verify them are missing:"
-    MSG[AUR_PGP_PROMPT]="Import them now with gpg --recv-keys? [Y/n] "
-    MSG[AUR_PGP_FAIL]="Importing the keys failed."
+    MSG[AUR_BUILD_FAIL]="Error: could not build %s."
+    MSG[AUR_PKG_MISSING]="Error: the build finished, but the package files of %s were not found."
+    MSG[AUR_INSTALL_FAIL]="Error: could not install %s."
+    MSG[AUR_PGP_ASK]="Verifying the sources of %s requires these PGP keys:"
+    MSG[AUR_PGP_PROMPT]="Import them? [Y/n] "
+    MSG[AUR_PGP_FAIL]="Error: could not import the PGP keys."
     MSG[AUR_DONE]=">> Installed:"
     MSG[AUR_FAILED]=">> Not installed:"
-    MSG[AUR_CLEANUP]=">> These packages were only needed for building and nothing requires them now; they can be removed:"
-    MSG[AUR_ERR_ROOT]="Error: AUR packages cannot be built as root (makepkg refuses). Run pac as a normal user; it calls sudo when needed."
-    MSG[AUR_ERR_NO_GIT]="Error: git not found; it is needed to download AUR build files. Run: sudo pacman -S git"
-    MSG[AUR_ASK_BASE_DEVEL]="Building AUR packages needs base-devel, which is not installed. Install it now? [Y/n] "
+    MSG[AUR_CLEANUP]=">> These build dependencies are no longer required:"
+    MSG[AUR_ERR_ROOT]="Error: AUR packages cannot be built as root. Run pac as a normal user."
+    MSG[AUR_ERR_NO_GIT]="Error: git not found. Install it with: sudo pacman -S git"
+    MSG[AUR_ASK_BASE_DEVEL]="Building AUR packages requires base-devel. Install it? [Y/n] "
     MSG[AUR_PREVIEW_LABELS]='{"repo":"Repository","name":"Name","base":"Package Base","version":"Version","desc":"Description","url":"URL","aur_url":"AUR URL","license":"Licenses","provides":"Provides","depends":"Depends On","makedepends":"Make Deps","optdepends":"Optional Deps","conflicts":"Conflicts With","maintainer":"Maintainer","orphan":"(orphan)","votes":"Votes","popularity":"Popularity","first":"First Submitted","modified":"Last Modified","outofdate":"Out-of-date"}'
     MSG[UPG_REPO]=">> Upgrading repo packages:"
-    MSG[UPG_REPO_FAIL]="pacman -Syu did not complete; AUR packages are not upgraded."
-    MSG[UPG_CHECKING]=">> Checking AUR packages for new versions..."
+    MSG[UPG_REPO_FAIL]="Error: the system upgrade did not complete. AUR packages were skipped."
+    MSG[UPG_CHECKING]=">> Checking for AUR upgrades..."
     MSG[UPG_NONE]="All AUR packages are up to date."
-    MSG[UPG_LIST]=">> These AUR packages have new versions:"
-    MSG[UPG_ASK]="Upgrade which? [Y/n/s] (Y all, s pick) "
-    MSG[UPG_PICK_HEADER]="Tab:toggle | Enter:confirm | Esc:cancel | all preselected"
-    MSG[UPG_VCS_NOTE]="Note: -git style packages only show up here when their version in the AUR changes."
+    MSG[UPG_LIST]=">> AUR packages to upgrade:"
+    MSG[UPG_ASK]="Upgrade all? [Y/n/s] (s: select packages) "
+    MSG[UPG_PICK_HEADER]="Tab:select | Enter:confirm | Esc:cancel"
+    MSG[UPG_VCS_NOTE]="Note: development packages such as -git are listed only when their AUR version changes."
     MSG[INSTALLED]="[Installed]"
     MSG[INSTALLING]=">> Installing:"
-    MSG[INSTALLING_FPK]=">> Installing (Flatpak):"
-    MSG[HEADER]="Tab:Multi-Select | Enter:Install | Ctrl+R:Force Refresh | Esc:Exit"
-    MSG[HEADER_CHECK]="Tab:Multi-Select | Enter:Review | Ctrl+R:Force Refresh | Esc:Exit"
-    MSG[STEP_FAILED]="This step did not complete; continuing with the rest of your selection."
-    MSG[EXEC]="> Executing: "
-    MSG[HINT]="For retry or logging, copy the command below:"
+    MSG[INSTALLING_FPK]=">> Installing Flatpak apps:"
+    MSG[HEADER]="Tab:select | Enter:install | Ctrl+R:refresh | Esc:quit"
+    MSG[HEADER_CHECK]="Tab:select | Enter:review | Ctrl+R:refresh | Esc:quit"
+    MSG[STEP_FAILED]="This step did not complete; continuing with the remaining packages."
+    MSG[EXEC]="> Running: "
+    MSG[HINT]="To retry, run:"
     MSG[REVIEWING_AUR]=">> Reviewing %s AUR package(s)"
-    MSG[REVIEW_FAILED_SHORT]="review failed"
-    MSG[REVIEW_ASK_TITLE]="AUR Security Review"
-    MSG[REVIEW_ASK_BODY]="%s AUR package(s) detected: %s"
-    MSG[REVIEW_ASK_HINT]="AUR packages may be risky; review is recommended; enter m to change the AI provider/model."
+    MSG[REVIEW_FAILED_SHORT]="Review failed"
+    MSG[REVIEW_ASK_TITLE]="AUR security review"
+    MSG[REVIEW_ASK_BODY]="%s AUR package(s): %s"
+    MSG[REVIEW_ASK_HINT]="AUR packages are uploaded by users and may pose security risks. Review is recommended."
     MSG[REVIEW_MODEL]="Current AI: %s"
-    MSG[REVIEW_ASK_PROMPT]="Run review? [Y/n/m] "
-    MSG[AI_UNAVAILABLE]="AI review unavailable (no usable provider). Run 'pac config', or install one of claude / codex / agy / opencode / litemiyu / miyu."
-    MSG[AI_UNAVAILABLE_SHORT]="AI review unavailable; this package cannot be reviewed."
-    MSG[AI_OFF]="AI features are off; AUR packages are not reviewed, pac asks before each build instead."
-    MSG[AI_OFF_CHECK]="AI features are off ('pac config ai on' re-enables them); --check has nothing to do."
-    MSG[REVIEW_ASK_PROMPT_NOAI]="Install without review? [y/N] "
-    MSG[INSTALL_RISK_LOW]="🟢Low Risk"
-    MSG[INSTALL_RISK_MEDIUM]="🟡Medium Risk"
-    MSG[INSTALL_RISK_HIGH]="🔴High Risk"
+    MSG[REVIEW_ASK_PROMPT]="Review? [Y/n/m] (m: set up the provider and model) "
+    MSG[AI_UNAVAILABLE]="No usable AI provider found. Run 'pac config' to set one up."
+    MSG[AI_UNAVAILABLE_SHORT]="AI review is unavailable."
+    MSG[AI_OFF]="AI features are off. Confirm each build manually."
+    MSG[AI_OFF_CHECK]="AI features are off, so nothing can be reviewed. Run 'pac config ai on' to enable them."
+    MSG[REVIEW_ASK_PROMPT_NOAI]="Skip the review and install? [y/N] "
+    MSG[INSTALL_RISK_LOW]="🟢Low risk"
+    MSG[INSTALL_RISK_MEDIUM]="🟡Medium risk"
+    MSG[INSTALL_RISK_HIGH]="🔴High risk"
     MSG[INSTALL_ONE]="Install %s? [Y/n] "
     MSG[INSTALL_ANYWAY]="Install %s anyway? [y/N] "
-    MSG[INSTALL_LOW_ALL]="Install these %s? [Y/n/s] (s: choose one by one) "
-    MSG[LOW_COUNT]="%s packages"
-    MSG[RISK_LOW]="Low Risk"
-    MSG[RISK_MEDIUM]="Medium Risk"
-    MSG[RISK_HIGH]="High Risk"
-    MSG[RECOMMEND_CONTINUE]="Recommended to continue installation"
-    MSG[RECOMMEND_CAUTION]="Recommended to install with caution"
-    MSG[RECOMMEND_CANCEL]="Recommended to cancel installation"
-    MSG[WHY_MALICIOUS]="found malicious behaviour"
-    MSG[WHY_MULTIPLE_SUSPICIOUS]="several suspicious things"
-    MSG[WHY_SUSPICIOUS_WEAK_TRUST]="something suspicious, and %s"
-    MSG[WHY_ONE_SUSPICIOUS]="one suspicious thing; check it before installing"
-    MSG[WHY_HYGIENE_WEAK_TRUST]="nothing suspicious, but %s, and %s"
-    MSG[WHY_UNPINNED_FETCH]="nothing suspicious, but the build downloads dependencies without pinned versions, so that code cannot be checked in advance"
-    MSG[WHY_PARTIAL_REVIEW]="nothing suspicious in the parts that were read, but some files are too large to be read in full"
-    MSG[WHY_HYGIENE_ONLY]="nothing suspicious; just note that %s"
-    MSG[WHY_NO_FINDINGS]="nothing suspicious"
-    MSG[SPOT_BINARY_REPACK]="it installs a prebuilt program whose code cannot be read line by line"
-    MSG[SPOT_UNPINNED_BUILD_FETCH]="the build downloads dependencies without pinned versions"
-    MSG[SPOT_WEAK_INTEGRITY]="the downloads are only weakly verified"
-    MSG[SPOT_SYSTEM_CHANGE]="installing it changes system settings"
-    MSG[SPOT_PARTIAL_REVIEW]="some files are too large to be read in full"
-    MSG[SPOT_OTHER]="some parts cannot be fully checked"
+    MSG[INSTALL_LOW_ALL]="Install the %s packages above? [Y/n/s] (s: choose one by one) "
+    MSG[LOW_COUNT]="%s package(s)"
+    MSG[RISK_LOW]="Low risk"
+    MSG[RISK_MEDIUM]="Medium risk"
+    MSG[RISK_HIGH]="High risk"
+    MSG[RECOMMEND_CONTINUE]="OK to install"
+    MSG[RECOMMEND_CAUTION]="Install with caution"
+    MSG[RECOMMEND_CANCEL]="Not recommended"
+    MSG[WHY_MALICIOUS]="malicious behavior detected"
+    MSG[WHY_MULTIPLE_SUSPICIOUS]="several suspicious items"
+    MSG[WHY_SUSPICIOUS_WEAK_TRUST]="suspicious content found, and %s"
+    MSG[WHY_ONE_SUSPICIOUS]="one suspicious item; verify it before installing"
+    MSG[WHY_HYGIENE_WEAK_TRUST]="nothing suspicious found, but %s, and %s"
+    MSG[WHY_UNPINNED_FETCH]="nothing suspicious found, but the build downloads unpinned dependencies that cannot be reviewed in advance"
+    MSG[WHY_PARTIAL_REVIEW]="nothing suspicious found, but some files are too large and were not fully reviewed"
+    MSG[WHY_HYGIENE_ONLY]="nothing suspicious found; %s"
+    MSG[WHY_NO_FINDINGS]="nothing suspicious found"
+    MSG[SPOT_BINARY_REPACK]="it contains prebuilt programs whose source cannot be reviewed"
+    MSG[SPOT_UNPINNED_BUILD_FETCH]="the build downloads unpinned dependencies"
+    MSG[SPOT_WEAK_INTEGRITY]="the integrity checks of the downloads are weak"
+    MSG[SPOT_SYSTEM_CHANGE]="the installation changes system settings"
+    MSG[SPOT_PARTIAL_REVIEW]="some files are too large and were not fully reviewed"
+    MSG[SPOT_OTHER]="some content cannot be reviewed"
     MSG[LIST_SEP]=", "
     MSG[COLON]=": "
-    MSG[WEAK_NEW_PACKAGE]="the package was only listed %s ago"
-    MSG[WEAK_NEW_COMMITTER]="the latest change comes from a committer who first appeared %s days ago"
-    MSG[TRUST_DETAIL]="listed for %s · %s votes"
-    MSG[TRUST_ORPHAN]="currently unmaintained"
+    MSG[WEAK_NEW_PACKAGE]="the package was first submitted %s ago"
+    MSG[WEAK_NEW_COMMITTER]="the latest committer first appeared %s days ago"
+    MSG[TRUST_DETAIL]="first submitted %s ago · %s votes"
+    MSG[TRUST_ORPHAN]="orphaned"
     MSG[TRUST_NEW_COMMITTER]="latest committer first appeared %s days ago"
-    MSG[TRUST_HISTORY_TRUNCATED]="git history incomplete (common with AUR mirrors), so recent changes and a recent change of maintainer cannot be seen"
+    MSG[TRUST_HISTORY_TRUNCATED]="incomplete Git history; recent changes and committers cannot be checked"
     MSG[AGE_DAYS]="%s days"
     MSG[AGE_MONTHS]="%s months"
-    MSG[AGE_YEARS]="%s+ years"
-    MSG[FINDING_UNVERIFIED]="(the AI quoted a line that is not in the files, probably a mistake; not counted)"
-    MSG[PARTIAL_FILES]="too large; only the beginning and the end were reviewed"
-    MSG[SRCINFO_MISMATCH]="the real download address %s does not appear in what the AUR web page shows (.SRCINFO), so the true source may be deliberately hidden"
-    MSG[SKIPPED]="Skipped install:"
-    MSG[CHECK_SKIP_REPO]="Check-only mode skips non-AUR packages:"
-    MSG[CHECK_DONE]="Review completed; no install was performed."
-    MSG[CHECK_FAILED]="One or more AUR reviews failed; no install was performed."
-    MSG[ERR_AI_LIB]="Error: lib/shorin-pac.sh not found; the installation may be incomplete."
-    MSG[ERR_REVIEW_METADATA]="Error: Could not collect complete AUR metadata."
-    MSG[ERR_REVIEW_FILES]="Error: Could not collect all AUR files for review."
+    MSG[AGE_YEARS]="%s years"
+    MSG[FINDING_UNVERIFIED]="(quote not found in the files; not counted in the rating)"
+    MSG[PARTIAL_FILES]="too large; only the beginning and end were reviewed"
+    MSG[SRCINFO_MISMATCH]="download address %s is not declared in .SRCINFO; the actual source may be hidden"
+    MSG[SKIPPED]="Skipped:"
+    MSG[CHECK_DONE]="Review complete."
+    MSG[CHECK_FAILED]="Error: some packages could not be reviewed."
+    MSG[ERR_AI_LIB]="Error: lib/shorin-pac.sh not found. Reinstall shorin-pac."
+    MSG[ERR_REVIEW_METADATA]="Error: could not get the complete AUR metadata."
+    MSG[ERR_REVIEW_FILES]="Error: could not read all build files."
+    MSG[OPT_SAVE]="  --save                 Save the address given with --aururl"
+    MSG[CLI_ONLY]="  --aur, --repo          Only the AUR or only the repos"
+    MSG[CLI_REST]="  -R -U -Q -F -D -T      Run by pacman"
+    MSG[USAGE]="Usage: pac [options] [query]"
 fi
 
 # --- 4. 帮助信息拦截 ---
 if [ "$SHOW_HELP" = true ]; then
     cat <<EOF_HELP
-Usage: ${0##*/} [options] [query]
+${MSG[USAGE]}
+
+${MSG[DESC]}
 
 ${MSG[OPTS]}
 ${MSG[OPT_HELP]}
 ${MSG[OPT_REFRESH]}
 ${MSG[OPT_CHECK]}
 ${MSG[OPT_UPGRADE]}
+${MSG[OPT_NOCONFIRM]}
+${MSG[OPT_AURURL]}
+${MSG[OPT_SAVE]}
 ${MSG[OPT_AI]}
 ${MSG[OPT_AI_MODEL]}
 ${MSG[OPT_NO_AI]}
 ${MSG[OPT_CONFIG]}
 
+${MSG[CLI]}
+${MSG[CLI_S]}
+${MSG[CLI_SYU]}
+${MSG[CLI_SS]}
+${MSG[CLI_SI]}
+${MSG[CLI_QU]}
+${MSG[CLI_SC]}
+${MSG[CLI_REST]}
+${MSG[CLI_ONLY]}
+
 ${MSG[ENV]}
 ${MSG[ENV_AI]}
 ${MSG[ENV_AUR]}
-
-Description:
-  ${MSG[DESC]}
-
-${MSG[FEAT]}
-  ${MSG[FEAT_1]}
-  ${MSG[FEAT_2]}
-  ${MSG[FEAT_3]}
-  ${MSG[FEAT_4]}
-  ${MSG[FEAT_5]}
-  ${MSG[FEAT_6]}
-
-${MSG[EX]}
-  ${0##*/} firefox        # 搜索 'firefox'
-  ${0##*/} -y             # 强制刷新 AUR 缓存与 Flatpak 列表并列出所有包
-  ${0##*/} -u             # 升级官方源和 AUR 包 / upgrade repo and AUR packages
-  ${0##*/} config         # 配置 AI 供应商 / configure the AI provider
 EOF_HELP
     exit 0
 fi
+
+# --aururl / --save：先定下 AUR 地址，lib/aur.sh 加载时会读它
+if [[ -n "$OPT_AUR_URL" && ! "$OPT_AUR_URL" =~ ^https?://[^[:space:]/]+(/[^[:space:]]*)?$ ]]; then
+    echo "${MSG[ERR_AUR_URL]}" >&2
+    exit 1
+fi
+if [[ -n "$OPT_AUR_RPC" ]]; then
+    OPT_AUR_RPC="${OPT_AUR_RPC%\?}"
+    if [[ "${OPT_AUR_RPC%/}" != "${OPT_AUR_URL:-https://aur.archlinux.org}/rpc" ]]; then
+        # shellcheck disable=SC2059
+        printf "${MSG[ERR_AUR_RPC]}\n" "${OPT_AUR_URL:-https://aur.archlinux.org}" >&2
+        exit 1
+    fi
+fi
+if [[ "$SAVE" == true ]]; then
+    if [[ -z "$OPT_AUR_URL" ]]; then
+        echo "${MSG[ERR_SAVE]}" >&2
+        exit 1
+    fi
+    [[ -n "$AI_LIB" ]] || { echo "${MSG[ERR_AI_LIB]}" >&2; exit 1; }
+    SHORIN_PAC_LOCALE="$ORIGINAL_LANG"
+    # shellcheck source=/dev/null
+    source "$AI_LIB"
+    { ai_init && config_aur_set "$OPT_AUR_URL"; } || exit 1
+    # yay --aururl ... --save 这样只为了保存的，存完就结束
+    if [[ -z "$PACMAN_OP" && "$UPGRADE" != true && "$CHECK_ONLY" != true && ${#QUERY_ARGS[@]} -eq 0 ]]; then exit 0; fi
+fi
+[[ -z "$OPT_AUR_URL" ]] || export SHORIN_PAC_AUR_URL="$OPT_AUR_URL"
 
 # --- 5. 核心依赖检查 ---
 # AUR 由 pac 自己构建（lib/aur.sh），不需要 paru / yay
@@ -578,7 +720,7 @@ if [[ -n "$AUR_INFO_PKG" ]]; then
     exit 0
 fi
 
-if [[ "$UPGRADE" != true ]]; then
+if [[ "$UPGRADE" != true && -z "$PACMAN_OP" ]]; then
     command -v fzf >/dev/null 2>&1 || { echo "${MSG[ERR_FZF]}" >&2; exit 1; }
 fi
 
@@ -954,6 +1096,7 @@ load_ai_lib() {
     # shellcheck source=/dev/null
     source "$AI_LIB"
     ai_init || return 1
+    if [[ "$NOCONFIRM" != true && -z "$AI_SPEC$AI_MODEL_OVERRIDE" ]]; then ai_first_run; fi
     if ! ai_enabled; then
         AI_OFF=true
         return 1
@@ -963,7 +1106,7 @@ load_ai_lib() {
         ai_resolve >/dev/null 2>&1 || return 1
         spec="${AI_PROVIDER_ID}:${AI_MODEL_OVERRIDE}"
     fi
-    ai_resolve "$spec" || return 1
+    ai_resolve "$spec" 2>/dev/null || return 1
     AI_LOADED=true
 }
 
@@ -1051,7 +1194,7 @@ run_aur_review() {
     local sys="${TMP_DIR}/review-${pkg}.system"
     # AUR 审查不需要工具：证据包里已有全部原文（含最近提交的 diff），工具只会让不可信的
     # PKGBUILD 有机会借模型之手执行命令。用 local 覆盖，下层每个后端都会看到关闭；
-    # 各 CLI 能关到什么程度不一样，见 README 的「AI 能用哪些工具」。
+    # 各 CLI 能关到什么程度不一样，见 README 的「AI 可使用的工具」。
     local AI_ALLOW_TOOLS=false
     compose_review_prompt "$sys"
     ai_json_complete "$sys" "$dossier" "$result" "$build_dir" "$REVIEW_JQ_CHECK"
@@ -1071,7 +1214,7 @@ review_load_result() {
 }
 
 review_human_age() {
-    # review_human_age DAYS：3206 → 「8 年多」，把天数换成人一眼能读懂的说法
+    # review_human_age DAYS：3206 → 「8 年」
     local days="$1"
     if (( days < 60 )); then
         printf "${MSG[AGE_DAYS]}" "$days"
@@ -1316,14 +1459,15 @@ aur_manual_confirm() {
     local -a files=()
     while true; do
         printf "\n\033[35m${MSG[AUR_MANUAL_ASK]}\033[0m " "$pkg"
-        read -r answer || answer="n"
+        pac_read answer || answer="n"
         case "${answer:-Y}" in
             y|Y|yes|YES)
                 AUR_DECISION[$base]=unreviewed
                 return 0
                 ;;
             v|V)
-                mapfile -t files < <(git -C "${AUR_BASE_DIR[$base]}" ls-files)
+                # PKGBUILD 排在最前
+                mapfile -t files < <(echo PKGBUILD; git -C "${AUR_BASE_DIR[$base]}" ls-files | grep -vx PKGBUILD)
                 (cd "${AUR_BASE_DIR[$base]}" && LC_ALL="$ORIGINAL_LANG" ${PAGER:-less} -- "${files[@]}") || true
                 ;;
             *)
@@ -1362,9 +1506,9 @@ review_job() {
 run_reviews() {
     # run_reviews PKGBASE...：并行审查，每完成一个打一行；级别记进 REVIEW_LEVEL
     local max="$REVIEW_JOBS" next=0 finished=0 beat=$SECONDS begin=$SECONDS width=0 base file label name rc
+    local every=10 end='\n' clear=''
     local -a queue=("$@")
     local -A started=()
-    [[ "$AI_PROVIDER_ID" == public ]] && max=1
     for base in "${queue[@]}"; do
         name=$(aur_base_label "$base")
         (( ${#name} > width )) && width=${#name}
@@ -1373,6 +1517,8 @@ run_reviews() {
     # shellcheck disable=SC2059
     printf "\n\033[35m${MSG[REVIEWING_AUR]}\033[0m \033[90m%s\033[0m\n" "${#queue[@]}" "$(ai_describe_selection)"
     echo "----------------------------------------"
+    # 等待时间在终端里每秒刷新同一行，写进文件时每 10 秒一行
+    [[ ! -t 1 ]] || { every=1; end='\r'; clear='\033[K'; }
     while (( finished < ${#queue[@]} )); do
         while (( next < ${#queue[@]} && ${#REVIEW_PIDS[@]} < max )); do
             base="${queue[next]}"
@@ -1405,11 +1551,11 @@ run_reviews() {
                 REVIEW_FAILURE_COUNT=$((REVIEW_FAILURE_COUNT + 1))
                 label=$'\033[31m'"${MSG[REVIEW_FAILED_SHORT]}"$'\033[0m'
             fi
-            printf '   %-*s  %s  \033[90m%ss\033[0m\n' "$width" "$(aur_base_label "$base")" "$label" $((SECONDS - started[$base]))
+            printf "$clear   %-*s  %s  \033[90m%ss\033[0m\n" "$width" "$(aur_base_label "$base")" "$label" $((SECONDS - started[$base]))
         done
-        if (( SECONDS - beat >= 10 && finished < ${#queue[@]} )); then
+        if (( SECONDS - beat >= every && finished < ${#queue[@]} )); then
             beat=$SECONDS
-            printf '\033[90m   %s (%ss)\033[0m\n' "$(ai_msg THINKING)" $((SECONDS - begin))
+            printf "$clear\033[90m   %s (%ss)\033[0m$end" "$(ai_msg THINKING)" $((SECONDS - begin))
         fi
     done
 }
@@ -1432,7 +1578,7 @@ show_reviewed() {
             fi
             # shellcheck disable=SC2059
             box_end "$(printf "${MSG[INSTALL_ANYWAY]}" "$(aur_base_label "$base")")"
-            read -r answer || answer=n
+            pac_read_risky answer || answer=n
             case "$answer" in
                 y|Y|yes|YES) [[ "$level" != failed ]] || AUR_DECISION[$base]=unreviewed ;;
                 *)
@@ -1461,7 +1607,7 @@ show_reviewed() {
     else
         box_end "$(printf "${MSG[INSTALL_LOW_ALL]}" "${#low[@]}")"
     fi
-    read -r answer || answer=n
+    pac_read answer || answer=n
     case "${answer:-Y}" in
         y|Y|yes|YES) return 0 ;;
         s|S) (( ${#low[@]} > 1 )) || answer=n ;;
@@ -1484,7 +1630,7 @@ show_reviewed() {
 aur_review_plan() {
     # 决定每个 pkgbase 装不装，写进 AUR_DECISION：问一次要不要审查 → 并行审查 → 逐框看报告并决定。
     # bases 倒着走构建顺序：你选的包在前，它们的 AUR 依赖在后。
-    local i base answer decision
+    local i base answer decision=""
     local -a bases=()
     REVIEW_FAILURE_COUNT=0
     for (( i = ${#AUR_BASE_ORDER[@]} - 1; i >= 0; i-- )); do bases+=("${AUR_BASE_ORDER[i]}"); done
@@ -1508,6 +1654,8 @@ aur_review_plan() {
     fi
 
     while true; do
+        # 刚在首次引导里启用了 AI，不重复询问
+        if [[ "${AI_JUST_ENABLED:-false}" == true && "$AI_LOADED" == true ]]; then AI_JUST_ENABLED=false; break; fi
         echo -e "\n\033[35m╭─ ${MSG[REVIEW_ASK_TITLE]}\033[0m"
         # shellcheck disable=SC2059
         printf "\033[35m│\033[0m ${MSG[REVIEW_ASK_BODY]}\n" "${#bases[@]}" \
@@ -1519,7 +1667,7 @@ aur_review_plan() {
             printf "\033[35m│\033[0m \033[90m${MSG[REVIEW_MODEL]}\033[0m\n" "$(ai_describe_selection)"
             printf "\033[35m╰─\033[0m %s" "${MSG[REVIEW_ASK_PROMPT]}"
             # 读不到输入（不是终端）时一个都不装，不能当成「不审查直接装」
-            read -r answer || { decision=skip; break; }
+            pac_read answer || { decision=skip; break; }
             case "${answer:-Y}" in
                 y|Y|yes|YES) break ;;
                 m|M) select_review_model || true ;;
@@ -1528,7 +1676,7 @@ aur_review_plan() {
         else
             echo -e "\033[35m│\033[0m \033[31m${MSG[AI_UNAVAILABLE_SHORT]}\033[0m"
             printf "\033[35m╰─\033[0m %s" "${MSG[REVIEW_ASK_PROMPT_NOAI]}"
-            read -r answer || answer=n
+            pac_read_risky answer || answer=n
             case "$answer" in
                 y|Y|yes|YES) decision=unreviewed ;;
                 *) decision=skip ;;
@@ -1591,8 +1739,6 @@ install_aur_packages() {
 
 run_upgrade() {
     # pac -u：先 pacman -Syu，再把 AUR 上有新版本的外来包送进同一套「解析 → 审查 → 构建」
-    local answer="" line name old new
-    local -a outdated=() names=() picked=()
     echo -e "\n\033[32m${MSG[UPG_REPO]}\033[0m"
     echo "----------------------------------------"
     aur_gray "\$ sudo pacman -Syu"
@@ -1601,23 +1747,34 @@ run_upgrade() {
         exit 1
     fi
 
+    pick_aur_upgrades "${QUERY_ARGS[@]}"
+    (( ${#PICKED[@]} )) || return 0
+    install_aur_packages "${PICKED[@]}"
+}
+
+pick_aur_upgrades() {
+    # pick_aur_upgrades [包名...]：列出 AUR 上有新版本的包，问要升级哪些，写进 PICKED；给了包名就只看这几个
+    local answer="" line name old new only="$*" vcs_note=""
+    local -a outdated=() names=()
+    PICKED=()
+    # 装有开发版软件包时才需要说明它们的版本号规则
+    grep -qE -- '-(git|svn|hg|bzr|fossil)$' <<< "$(pacman -Qmq 2>/dev/null)" && vcs_note="${MSG[UPG_VCS_NOTE]}"
     echo -e "\n\033[35m${MSG[UPG_CHECKING]}\033[0m"
     if ! line=$(aur_outdated); then
         printf "${MSG[AUR_ERR_RPC]}\n" "$AUR_URL" >&2
         exit 1
     fi
     [[ -n "$line" ]] && mapfile -t outdated <<< "$line"
-    # pac -u foo bar：只看点名的这几个
-    if (( ${#QUERY_ARGS[@]} )); then
+    if [[ -n "$only" ]]; then
         local -a kept=()
         for line in "${outdated[@]}"; do
-            [[ " ${QUERY_ARGS[*]} " == *" ${line%% *} "* ]] && kept+=("$line")
+            [[ " $only " == *" ${line%% *} "* ]] && kept+=("$line")
         done
         outdated=("${kept[@]}")
     fi
     if (( ${#outdated[@]} == 0 )); then
         echo -e "\033[32m${MSG[UPG_NONE]}\033[0m"
-        echo -e "\033[90m${MSG[UPG_VCS_NOTE]}\033[0m"
+        [[ -z "$vcs_note" ]] || echo -e "\033[90m${vcs_note}\033[0m"
         return 0
     fi
 
@@ -1627,31 +1784,209 @@ run_upgrade() {
         printf "   %-36s \033[90m%s\033[0m -> \033[32m%s\033[0m\n" "$name" "$old" "$new"
         names+=("$name")
     done
-    echo -e "\033[90m${MSG[UPG_VCS_NOTE]}\033[0m"
+    [[ -z "$vcs_note" ]] || echo -e "\033[90m${vcs_note}\033[0m"
     printf '%s' "${MSG[UPG_ASK]}"
-    read -r answer || answer="n"
+    pac_read answer || answer="n"
     case "${answer:-Y}" in
-        y|Y|yes|YES) picked=("${names[@]}") ;;
+        y|Y|yes|YES) PICKED=("${names[@]}") ;;
         s|S)
             command -v fzf >/dev/null 2>&1 || { echo "${MSG[ERR_FZF]}" >&2; exit 1; }
-            mapfile -t picked < <(printf '%s\n' "${outdated[@]}" |
-                fzf --multi --bind 'start:select-all' --height=60% --layout=reverse --border \
+            mapfile -t PICKED < <(printf '%s\n' "${outdated[@]}" |
+                fzf --multi --bind 'load:select-all' --height=60% --layout=reverse --border \
                     --header "${MSG[UPG_PICK_HEADER]}" | awk '{print $1}' || true)
             ;;
-        *) return 0 ;;
     esac
-    (( ${#picked[@]} )) || return 0
-    install_aur_packages "${picked[@]}"
+    return 0
+}
+
+# --- 7b. pacman / yay / paru 式的用法：pac -S、pac -Syu、pac -Ss…… ---
+
+cli_sync() {
+    # pac -S[y][u] [目标...]：官方源里有的交给 pacman，其余的走 AUR 那一套
+    local t name line
+    local -a repo_pkgs=() aur=() cmd=()
+    local refresh="${OP_FLAGS//[!y]/}" up="${OP_FLAGS//[!u]/}" rest="${OP_FLAGS//[yu]/}"
+    if [[ -z "$refresh$up" && ${#QUERY_ARGS[@]} -eq 0 ]]; then
+        aur_pacman "-S$rest" "${OP_OPTS[@]}"
+        return
+    fi
+    # 先刷新数据库，再判断目标在官方源还是在 AUR
+    if [[ -n "$refresh" && "$ONLY" != aur && ${#QUERY_ARGS[@]} -gt 0 ]]; then
+        aur_pacman "-S$refresh" || return 1
+        refresh=""
+    fi
+    for t in "${QUERY_ARGS[@]}"; do
+        if [[ "$t" == aur/* ]]; then
+            aur+=("${t#aur/}")
+        elif [[ "$t" == */* || "$ONLY" == repo ]]; then
+            repo_pkgs+=("$t")
+        elif [[ "$ONLY" == aur ]] || ! aur_in_repos "$t"; then
+            aur+=("$t")
+        else
+            repo_pkgs+=("$t")
+        fi
+    done
+
+    if (( ${#repo_pkgs[@]} )) || [[ "$ONLY" != aur && -n "$refresh$up" ]]; then
+        cmd=("-S$refresh$up$rest" "${OP_OPTS[@]}")
+        (( ${#repo_pkgs[@]} == 0 )) || cmd+=(-- "${repo_pkgs[@]}")
+        aur_gray "\$ sudo pacman ${cmd[*]}"
+        if ! aur_pacman "${cmd[@]}"; then
+            [[ -z "$up" || "$ONLY" == repo ]] || echo -e "\033[31m${MSG[UPG_REPO_FAIL]}\033[0m" >&2
+            return 1
+        fi
+    fi
+
+    if [[ "$NEEDED" == true && ${#aur[@]} -gt 0 ]]; then
+        # --needed：AUR 上的版本不比本机新就不用重新构建
+        local info ver have
+        local -a kept=()
+        if ! info=$(aur_rpc_info "${aur[@]}"); then
+            printf "${MSG[AUR_ERR_RPC]}\n" "$AUR_URL" >&2
+            return 1
+        fi
+        for name in "${aur[@]}"; do
+            ver=$(jq -r --arg n "$name" 'first(.[] | select(.Name == $n) | .Version) // empty' <<< "$info")
+            have=$(pacman -Q -- "$name" 2>/dev/null | cut -d' ' -f2) || have=""
+            if [[ -n "$ver" && -n "$have" ]] && (( $(vercmp "$ver" "$have") <= 0 )); then
+                printf "${MSG[AUR_UP_TO_DATE]}\n" "$name"
+            else
+                kept+=("$name")
+            fi
+        done
+        aur=("${kept[@]}")
+    fi
+    if [[ -n "$up" && "$ONLY" != repo ]]; then
+        pick_aur_upgrades
+        for line in "${PICKED[@]}"; do
+            [[ " ${aur[*]} " == *" $line "* ]] || aur+=("$line")
+        done
+    fi
+    (( ${#aur[@]} )) || return 0
+    install_aur_packages "${aur[@]}"
+}
+
+cli_search() {
+    # pac -Ss：先官方源，再 AUR；有一边搜到就算成功
+    local found=1 quiet=false
+    [[ "$OP_FLAGS" != *q* ]] || quiet=true
+    if [[ "$ONLY" != aur ]]; then
+        LC_ALL="$ORIGINAL_LANG" pacman "-S$OP_FLAGS" "${OP_OPTS[@]}" -- "${QUERY_ARGS[@]}" && found=0
+    fi
+    if [[ "$ONLY" != repo && ${#QUERY_ARGS[@]} -gt 0 ]]; then
+        aur_search "$quiet" "${QUERY_ARGS[@]}" && found=0
+    fi
+    return "$found"
+}
+
+cli_info() {
+    # pac -Si：官方源里有的问 pacman，其余的查 AUR
+    local t out rc=0
+    if (( ${#QUERY_ARGS[@]} == 0 )); then
+        LC_ALL="$ORIGINAL_LANG" pacman "-S$OP_FLAGS" "${OP_OPTS[@]}"
+        return
+    fi
+    for t in "${QUERY_ARGS[@]}"; do
+        if [[ "$t" != aur/* && "$ONLY" != aur ]] &&
+            { [[ "$ONLY" == repo || "$t" == */* ]] || pacman -Si -- "$t" >/dev/null 2>&1; }; then
+            LC_ALL="$ORIGINAL_LANG" pacman "-S$OP_FLAGS" "${OP_OPTS[@]}" -- "$t" || rc=1
+            continue
+        fi
+        out=$(aur_preview "${t#aur/}" /nonexistent)
+        if [[ -n "$out" ]]; then
+            printf '%s\n\n' "$out"
+        else
+            aur_not_found "${t#aur/}"
+            rc=1
+        fi
+    done
+    return "$rc"
+}
+
+cli_query_upgrades() {
+    # pac -Qu：pacman 数据库里的，加上 AUR 上有新版本的
+    local line name old new found=1 bold="" green="" off=""
+    if [[ "$ONLY" != aur ]]; then
+        LC_ALL="$ORIGINAL_LANG" pacman "-Q$OP_FLAGS" "${OP_OPTS[@]}" -- "${QUERY_ARGS[@]}" && found=0
+    fi
+    # -n 只看官方源的包
+    [[ "$ONLY" != repo && "$OP_FLAGS" != *n* ]] || return "$found"
+    if ! line=$(aur_outdated); then
+        printf "${MSG[AUR_ERR_RPC]}\n" "$AUR_URL" >&2
+        return 1
+    fi
+    if [[ -t 1 ]]; then bold=$'\033[1m' green=$'\033[1;32m' off=$'\033[0m'; fi
+    while read -r name old new; do
+        [[ -n "$name" ]] || continue
+        [[ ${#QUERY_ARGS[@]} -eq 0 || " ${QUERY_ARGS[*]} " == *" $name "* ]] || continue
+        found=0
+        if [[ "$OP_FLAGS" == *q* ]]; then
+            echo "$name"
+        else
+            echo "$bold$name $green$old$off -> $green$new$off"
+        fi
+    done <<< "$line"
+    return "$found"
+}
+
+cli_clean() {
+    # pac -Sc / -Scc：pacman 自己的缓存，再加上 pac 构建 AUR 包留下的
+    local all=false
+    if [[ "$ONLY" != aur ]]; then
+        aur_pacman "-S$OP_FLAGS" "${OP_OPTS[@]}" || return 1
+    fi
+    [[ "$ONLY" != repo ]] || return 0
+    [[ "$OP_FLAGS" != *c*c* ]] || all=true
+    aur_clean_cache "$all"
+}
+
+run_pacman_cli() {
+    # 和 AUR 有关的几种由 pac 处理，其余的原样交给 pacman
+    local -a cmd=()
+    case "$PACMAN_OP:$OP_FLAGS" in
+        *:*h*|S:*[lgpw]*) ;;
+        S:*s*) cli_search; return ;;
+        S:*i*) cli_info; return ;;
+        S:*c*) cli_clean; return ;;
+        S:*) cli_sync; return ;;
+        Q:*u*) cli_query_upgrades; return ;;
+    esac
+    if [[ "$ONLY" == aur ]]; then
+        echo "${MSG[ERR_ONLY_AUR]}" >&2
+        return 1
+    fi
+    cmd=("-$PACMAN_OP$OP_FLAGS" "${OP_OPTS[@]}")
+    (( ${#QUERY_ARGS[@]} == 0 )) || cmd+=(-- "${QUERY_ARGS[@]}")
+    case "$PACMAN_OP:$OP_FLAGS" in
+        *:*h*|[QTV]:*|S:*[lgp]*|[RU]:*p*|D:*k*) LC_ALL="$ORIGINAL_LANG" pacman "${cmd[@]}" ;;
+        F:*) if [[ "$OP_FLAGS" == *y* ]]; then aur_pacman "${cmd[@]}"; else LC_ALL="$ORIGINAL_LANG" pacman "${cmd[@]}"; fi ;;
+        *) aur_pacman "${cmd[@]}" ;;
+    esac
 }
 
 if [[ "$UPGRADE" == true ]]; then
     run_upgrade
     exit $?
 fi
+if [[ -n "$PACMAN_OP" ]]; then
+    if [[ " ${QUERY_ARGS[*]} " == *" - "* ]]; then
+        # pac -S - < 列表文件：目标从标准输入读，读完把标准输入换回终端，后面才能提问
+        STDIN_ARGS=()
+        for arg in "${QUERY_ARGS[@]}"; do
+            if [[ "$arg" == - ]]; then read -r -d '' -a STDIN_LINES || true; STDIN_ARGS+=("${STDIN_LINES[@]}"); else STDIN_ARGS+=("$arg"); fi
+        done
+        QUERY_ARGS=("${STDIN_ARGS[@]}")
+        if { : < /dev/tty; } 2>/dev/null; then exec < /dev/tty; else exec < /dev/null; fi
+    fi
+    # 函数里的失败都自己处理了；放在 || 后面，set -e 不会在 pacman 返回非零时直接退出
+    CLI_RC=0
+    run_pacman_cli || CLI_RC=$?
+    exit "$CLI_RC"
+fi
 
 # --- 8. 数据生成器 (后台运行) ---
 # 利用内部自调用作为守护进程生成初始列表
-"$SCRIPT_PATH" --generate-list "$FORCE_REFRESH" "$INSTALLED_LIST" "$AUR_CACHE" "${MSG[INSTALLED]}" "$AUR_URL" > "$PIPE_FIFO" 2>/dev/null &
+"$SCRIPT_PATH" --generate-list "$FORCE_REFRESH" "$INSTALLED_LIST" "$AUR_CACHE" "${MSG[INSTALLED]}" "$AUR_URL" "$CHECK_ONLY" > "$PIPE_FIFO" 2>/dev/null &
 PID_GEN=$!
 
 # --- 9. 交互式 FZF 渲染 ---
@@ -1659,16 +1994,16 @@ COLOR_YELLOW=$'\033[33m'
 COLOR_CYAN=$'\033[36m'
 COLOR_RESET=$'\033[0m'
 if [[ "$CHECK_ONLY" == true ]]; then
-    FZF_HEADER="${MSG[HEADER_CHECK]} | ${COLOR_YELLOW}pacman + AUR${COLOR_RESET}"
+    FZF_HEADER="${MSG[HEADER_CHECK]} | ${COLOR_YELLOW}AUR${COLOR_RESET}"
 else
     FZF_HEADER="${MSG[HEADER]} | ${COLOR_YELLOW}pacman + AUR${COLOR_RESET}"
 fi
-if [[ "$HAS_FLATPAK" == true ]]; then
+if [[ "$HAS_FLATPAK" == true && "$CHECK_ONLY" != true ]]; then
     FZF_HEADER+=" & ${COLOR_CYAN}Flatpak${COLOR_RESET}"
 fi
 
 # 构造安全的 reload 命令
-RELOAD_CMD=$(printf "%q " "$SCRIPT_PATH" --generate-list true "$INSTALLED_LIST" "$AUR_CACHE" "${MSG[INSTALLED]}" "$AUR_URL")
+RELOAD_CMD=$(printf "%q " "$SCRIPT_PATH" --generate-list true "$INSTALLED_LIST" "$AUR_CACHE" "${MSG[INSTALLED]}" "$AUR_URL" "$CHECK_ONLY")
 
 set +e
 fzf --multi --ansi \
@@ -1718,14 +2053,7 @@ if [[ $FZF_EXIT -eq 0 ]] && [[ -s "$TARGET_FILE" ]]; then
         fi
     done
 
-    if [[ "$CHECK_ONLY" == true ]]; then
-        # 仅审查模式只处理 AUR；官方源与 Flatpak 都跳过
-        if [[ ${#REPO_PACKAGES[@]} -gt 0 || ${#FPK_PACKAGES[@]} -gt 0 ]]; then
-            echo -e "\033[33m${MSG[CHECK_SKIP_REPO]}\033[0m"
-            [[ ${#REPO_PACKAGES[@]} -eq 0 ]] || echo "${REPO_PACKAGES[*]}"
-            [[ ${#FPK_PACKAGES[@]} -eq 0 ]] || echo "${FPK_PACKAGES[*]}"
-        fi
-    else
+    if [[ "$CHECK_ONLY" != true ]]; then
         if [[ ${#REPO_PACKAGES[@]} -gt 0 ]]; then
             FINAL_CMD="sudo pacman -S ${REPO_PACKAGES[*]}"
 

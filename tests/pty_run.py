@@ -2,7 +2,7 @@
 """在伪终端里运行一条命令，看到指定的文字就输入对应的回答。
 
 用法：pty_run.py [-t 超时秒数] [-a 文字 回答]... -- 命令...
-每条 -a 可以反复匹配；回答写 ^C 表示按 Ctrl+C。命令的输出原样打到标准输出，退出码同命令的退出码。
+每条 -a 可以反复匹配；同一段文字写了几条时，依次回答，最后一条反复用；回答写 ^C 表示按 Ctrl+C。命令的输出原样打到标准输出，退出码同命令的退出码。
 最后检查命令所在的会话里还有没有留下的进程，有就在标准错误里列出来，退出码改成 99。
 """
 import os, pty, select, signal, subprocess, sys, time
@@ -36,10 +36,15 @@ while True:
             sys.stdout.buffer.flush()
             buffer += data
             while True:  # 按出现的先后回答；答过的部分不再匹配
-                hits = [(buffer.find(p), p, a) for p, a in rules if p in buffer]
+                hits = [(buffer.find(p), i) for i, (p, a) in enumerate(rules) if p in buffer]
                 if not hits:
                     break
-                at, pattern, answer = min(hits)
+                at, index = min(hits)
+                pattern, answer = rules[index]
+                if answer.startswith(b"$env:"):  # 密钥不写在命令行里
+                    answer = os.environb[answer[5:].strip()] + b"\n"
+                if any(p == pattern for p, a in rules[index + 1:]):
+                    del rules[index]
                 buffer = buffer[at + len(pattern):]
                 time.sleep(0.1)
                 os.write(fd, answer)

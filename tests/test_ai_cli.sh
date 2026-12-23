@@ -48,3 +48,52 @@ for proto in claude-code codex antigravity opencode litemiyu miyu; do
     is "$proto：说到一半超时，算失败" "$rc" 1
 done
 is "不留下中间文件" "$(cd "$WORK" && ls out.payload out.stream 2>/dev/null)" ""
+
+# --- 各家供应商特有的要求：用假的 curl 记下地址和请求头 ---
+mkdir -p "$WORK/curl"
+cat > "$WORK/curl/curl" <<'FAKE'
+#!/usr/bin/env bash
+out=/dev/stdout url="" code="${FAKE_CODE:-200}" write=no
+while (( $# )); do
+    case "$1" in
+        -o) out="$2"; shift ;;
+        -w) write=yes; shift ;;
+        http*) url="$1" ;;
+    esac
+    shift
+done
+{ echo "url $url"; cat; } >> "$FAKE_CURL_LOG"
+[[ "$url" != */models* ]] || { code=200; printf '%s\n' "$FAKE_MODELS"; }
+[[ "$url" == */models* ]] || printf '%s' '{"choices":[{"message":{"content":"{}"}}],"content":[{"type":"text","text":"{}"}]}' > "$out"
+[[ "$write" == no ]] || printf '%s' "$code"
+FAKE
+chmod +x "$WORK/curl/curl"
+export FAKE_CURL_LOG="$WORK/curl.log"
+ask() { # ask <地址> <模型>：审查一次，结果在 log
+    : > "$FAKE_CURL_LOG"
+    AI_PROVIDER_JSON=$(jq -nc --arg u "$1" '{id: "x", protocol: "openai-chat", base_url: $u, api_key: "k"}') AI_MODEL="$2"
+    PATH="$WORK/curl:$PATH" ai_json_complete "$WORK/sys" "$WORK/user" "$WORK/out" "$WORK" "${3:-true}" 2> /dev/null
+    log=$(cat "$FAKE_CURL_LOG")
+}
+ask https://opencode.ai/inference/go/openai/v1 qwen4-max
+is "OpenCode Go：带会话编号" "$(grep -cE '^x-opencode-session: ses_[0-9a-f]{26}$' <<< "$log")" 1
+ask https://opencode.ai/inference/go/openai/v1 qwen4-max false
+is "OpenCode Go：重试时会话编号不变" "$(grep -c x-opencode-session <<< "$log"):$(grep x-opencode-session <<< "$log" | sort -u | wc -l)" 2:1
+ask https://api.commandcode.ai/provider/v1 deepseek/deepseek-v4.1-flash
+is "Command Code：带会话编号" "$(grep -cE '^CommandCode-Session-Id: ses_[0-9a-f]{26}$' <<< "$log")" 1
+has "Command Code：一般模型用 Chat Completions" "$log" "url https://api.commandcode.ai/provider/v1/chat/completions"
+ask https://api.commandcode.ai/provider/v1 claude-sonnet-5-6
+has "Command Code：Claude 模型用 Anthropic 接口" "$log" "url https://api.commandcode.ai/provider/v1/messages"
+ask https://api.deepseek.com/v1 deepseek-flash
+hasnt "其他供应商不带会话编号" "${log,,}" "session"
+
+models() { # models <地址>：获取一次模型列表
+    AI_FETCHED=""; PATH="$WORK/curl:$PATH" ai_fetch_models "$1" openai-chat k > /dev/null; rc=$?
+}
+export FAKE_MODELS='{"data":[{"id":"a","type":"chat"},{"id":"b-free","type":"chat"},{"id":"c-1","type":"decision"}]}'
+models https://opencode.ai/inference/go/openai/v1
+is "OpenCode Go：不列免费模型和不能对话的模型" "$AI_FETCHED" a
+FAKE_CODE=401 models https://api.commandcode.ai/provider/v1
+is "Command Code：模型列表不验证密钥，另外检查" "$rc:$AI_FETCH_CODE" 1:401
+FAKE_CODE=400 models https://api.commandcode.ai/provider/v1
+is "Command Code：密钥有效" "$rc" 0

@@ -40,7 +40,7 @@ is "AUR 依赖排在前面构建" "${AUR_BASE_ORDER[*]}" "sptest-lib sptest-app"
 aur_resolve sptest-clean sptest-nodep sptest-app > "$WORK/out" 2>&1
 is "一个包解析失败，其他包继续" "$?:${AUR_BASE_ORDER[*]}" "0:sptest-clean sptest-lib sptest-app"
 is "记下跳过了哪个" "${AUR_UNRESOLVED[*]}" sptest-nodep
-has "说明跳过的原因" "$(plain < "$WORK/out")" "跳过 sptest-nodep"
+has "说明跳过的原因" "$(plain < "$WORK/out")" "已跳过 sptest-nodep"
 
 aur_resolve sptest-clean sptest-no-such-package > "$WORK/out" 2>&1
 is "AUR 里没有的包也只跳过它" "$?:${AUR_BASE_ORDER[*]}:${AUR_UNRESOLVED[*]}" "0:sptest-clean:sptest-no-such-package"

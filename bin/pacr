@@ -89,117 +89,112 @@ fi
 
 declare -A MSG
 if [[ "$IS_CHINESE_LOCALE" == true ]]; then
-    MSG[DESC]="统一模糊搜索并卸载系统软件包 (支持 Pacman/AUR 与 Flatpak)，可用 AI 检测家目录残留并移入回收站。"
+    MSG[DESC]="搜索并卸载软件包，可检测并清理主目录中的残留文件。"
     MSG[OPTS]="选项："
-    MSG[OPT_HELP]="  --help, -h      显示此帮助信息并退出"
-    MSG[OPT_CLEAN]="  --clean         卸载前用 AI 检测残留（不再询问）"
-    MSG[OPT_NO_CLEAN]="  --no-clean      跳过残留检测（不再询问）"
-    MSG[OPT_SCAN]="  --scan          只检测并列出残留，不卸载、不删除"
-    MSG[OPT_RM]="  --rm            残留直接删除，而不是移入回收站"
-    MSG[OPT_AI]="  --ai <供应商[:模型]>  本次使用指定的 AI 供应商/模型"
-    MSG[OPT_AI_MODEL]="  --ai-model <模型>     只更换当前供应商下的模型"
-    MSG[OPT_NO_AI]="  --no-ai         本次关闭 AI：不检测残留、不再询问（持久关闭用 pac config ai off）"
-    MSG[FEAT]="功能特性："
-    MSG[FEAT_1]="- 大一统架构：同屏混合显示并多选 Native 包与 Flatpak 应用"
-    MSG[FEAT_2]="- 彻底与安全：Pacman 递归删除配置 (-Rns)，Flatpak 原生防误删保护"
-    MSG[FEAT_3]="- 残留清理：卸载前 AI 判断家目录里的配置/缓存/数据残留，勾选后移入回收站"
-    MSG[FEAT_4]="- 视觉标识：蓝色(官方源) | 紫色(AUR) | 青色(Flatpak)"
-    MSG[EX]="示例："
-    MSG[ERR_FZF]="错误：未找到 fzf，请先安装。"
-    MSG[REMOVING_PAC]=">> 准备卸载 (Pacman/AUR)："
-    MSG[REMOVING_FPK]=">> 准备卸载 (Flatpak)："
-    MSG[HEADER]="Tab:多选 | Enter:卸载 | Alt+C:卸载并清残留 | Ctrl+R:刷新 | Esc:退出"
-    MSG[CLEAN_ASK_TITLE]="AI 残留检测"
+    MSG[OPT_HELP]="  -h, --help             显示此帮助信息"
+    MSG[OPT_CLEAN]="  --clean                卸载前检测残留文件"
+    MSG[OPT_NO_CLEAN]="  --no-clean             不检测残留文件"
+    MSG[OPT_SCAN]="  --scan                 仅列出残留文件，不卸载"
+    MSG[OPT_RM]="  --rm                   直接删除残留文件，不移入回收站"
+    MSG[OPT_AI]="  --ai <供应商[:模型]>   指定本次使用的 AI 供应商和模型"
+    MSG[OPT_AI_MODEL]="  --ai-model <模型>      指定本次使用的模型"
+    MSG[OPT_NO_AI]="  --no-ai                本次禁用 AI 功能"
+    MSG[ERR_FZF]="错误：未找到 fzf，请运行 sudo pacman -S fzf 安装。"
+    MSG[REMOVING_PAC]=">> 正在卸载软件包："
+    MSG[REMOVING_FPK]=">> 正在卸载 Flatpak 应用："
+    MSG[HEADER]="Tab:多选 | Enter:卸载 | Alt+C:卸载并清理残留 | Ctrl+R:刷新 | Esc:退出"
+    MSG[CLEAN_ASK_TITLE]="残留检测"
     MSG[CLEAN_ASK_BODY]="将卸载：%s"
-    MSG[CLEAN_ASK_HINT]="检测家目录中属于这些软件的配置/缓存/数据，勾选后在卸载成功后移入回收站；输入 m 更换 AI。"
+    MSG[CLEAN_ASK_HINT]="查找主目录中的残留文件，卸载后移入回收站。"
     MSG[CLEAN_ASK_MODEL]="当前 AI：%s"
-    MSG[CLEAN_ASK_PROMPT]="是否使用 AI 检测卸载残留? [Y/n/m] "
-    MSG[AI_UNAVAILABLE]="AI 不可用（未找到可用供应商），将只按名称启发式列出残留。运行 pac config 可配置。"
-    MSG[AI_OFF]="AI 功能已关闭，跳过残留检测（要按名称启发式检测请加 --clean 或 --scan）。"
-    MSG[AI_OFF_SCAN]="AI 功能已关闭，只按名称启发式列出残留。"
-    MSG[COLLECTING]=">> 正在收集..."
+    MSG[CLEAN_ASK_PROMPT]="是否检测残留文件？[Y/n/m]（m：配置供应商和模型） "
+    MSG[AI_UNAVAILABLE]="未找到可用的 AI 供应商，将仅按名称匹配。请运行 pac config 配置。"
+    MSG[AI_OFF]="AI 功能已关闭，跳过残留检测。"
+    MSG[AI_OFF_SCAN]="AI 功能已关闭，仅按名称匹配残留文件。"
+    MSG[COLLECTING]=">> 正在收集软件包信息……"
     MSG[TOKENS]="关键词："
     MSG[CANDIDATES]="候选：%s 项"
-    MSG[NO_CANDIDATES]="未在家目录发现相关残留。"
-    MSG[AI_FAILED]="AI 检测失败，改为按名称启发式列出残留。"
+    MSG[NO_CANDIDATES]="未发现残留文件。"
+    MSG[AI_FAILED]="AI 检测失败，将仅按名称匹配。"
     MSG[AI_NOTES]=">> AI 备注"
-    MSG[PICK_HEADER]="Tab:勾选/取消 | Enter:确认 | Esc:不清理 | 高置信度已预选"
-    MSG[PICK_PROMPT]="残留清单> "
-    MSG[PICK_NONE]="未勾选任何残留。"
-    MSG[PICKED]=">> 残留清单（卸载成功后移入回收站，共 %s 项）"
-    MSG[PICKED_RM]=">> 残留清单（卸载成功后直接删除，共 %s 项）"
-    MSG[SCAN_DONE]="仅扫描模式：未卸载、未删除。"
-    MSG[CONFIRM_REMOVE]="继续卸载? [Y/n] "
+    MSG[PICK_HEADER]="Tab:选择 | Enter:确认 | Esc:跳过清理"
+    MSG[PICK_PROMPT]="残留文件> "
+    MSG[PICK_NONE]="未选择残留文件。"
+    MSG[PICKED]=">> 卸载后移入回收站（%s 项）"
+    MSG[PICKED_RM]=">> 卸载后删除（%s 项）"
+    MSG[SCAN_DONE]="扫描完成。"
+    MSG[CONFIRM_REMOVE]="是否继续卸载？[Y/n] "
     MSG[CANCELLED]="已取消。"
-    MSG[REMOVE_FAILED]="卸载未成功完成，残留未处理。"
-    MSG[TRASHING]=">> 正在处理残留"
+    MSG[REMOVE_FAILED]="卸载未完成，已保留残留文件。"
+    MSG[TRASHING]=">> 正在清理残留文件"
     MSG[TRASHED]="已移入回收站："
     MSG[DELETED]="已删除："
-    MSG[TRASH_FAILED]="处理失败："
+    MSG[TRASH_FAILED]="无法清理："
     MSG[TRASH_BACKEND]="回收站："
-    MSG[DONE]="完成：%s 项已处理"
+    MSG[DONE]="已清理 %s 项"
     MSG[SRC_AI]="AI"
     MSG[SRC_HEURISTIC]="名称匹配"
-    MSG[SRC_AI_EXTRA]="AI 自行发现"
+    MSG[SRC_AI_EXTRA]="AI 发现"
     MSG[CONF_HIGH]="高"
     MSG[CONF_MEDIUM]="中"
     MSG[CONF_LOW]="低"
+    MSG[USAGE]="用法：pacr [选项] [关键词]"
+    MSG[ERR_ARG]="错误：%s 需要一个参数。"
+    MSG[ERR_OPT]="错误：无效的选项 %s，请运行 pacr --help 查看用法。"
 else
-    MSG[DESC]="Unified fuzzy search & remove for system packages (Pacman/AUR & Flatpak), with AI leftover detection in HOME and trash."
+    MSG[DESC]="Search and remove packages, and clean up leftover files in the home directory."
     MSG[OPTS]="Options:"
-    MSG[OPT_HELP]="  --help, -h      Show this help and exit"
-    MSG[OPT_CLEAN]="  --clean         Detect leftovers with AI before removal (no prompt)"
-    MSG[OPT_NO_CLEAN]="  --no-clean      Skip leftover detection (no prompt)"
-    MSG[OPT_SCAN]="  --scan          Only detect and list leftovers; do not remove or delete anything"
-    MSG[OPT_RM]="  --rm            Delete leftovers directly instead of moving them to the trash"
-    MSG[OPT_AI]="  --ai <provider[:model]>  Use this AI provider/model for this run"
-    MSG[OPT_AI_MODEL]="  --ai-model <model>       Only switch the model of the current provider"
-    MSG[OPT_NO_AI]="  --no-ai         Disable AI for this run: no leftover detection, no prompt (persist with 'pac config ai off')"
-    MSG[FEAT]="Features:"
-    MSG[FEAT_1]="- Unified UI: Mix, multi-select and remove Native & Flatpak apps together"
-    MSG[FEAT_2]="- Safe & Clean: Pacman recursive remove (-Rns), Flatpak native protection"
-    MSG[FEAT_3]="- Leftover cleanup: AI spots config/cache/data leftovers in HOME; selected ones go to the trash after removal"
-    MSG[FEAT_4]="- Visuals: Blue(Repo) | Purple(AUR) | Cyan(Flatpak)"
-    MSG[EX]="Example:"
-    MSG[ERR_FZF]="Error: fzf not found."
-    MSG[REMOVING_PAC]=">> Preparing to remove (Pacman/AUR):"
-    MSG[REMOVING_FPK]=">> Preparing to remove (Flatpak):"
-    MSG[HEADER]="Tab:Multi-Select | Enter:Remove | Alt+C:Remove+Clean | Ctrl+R:Reload | Esc:Exit"
-    MSG[CLEAN_ASK_TITLE]="AI Leftover Detection"
+    MSG[OPT_HELP]="  -h, --help             Show this help"
+    MSG[OPT_CLEAN]="  --clean                Detect leftover files before removal"
+    MSG[OPT_NO_CLEAN]="  --no-clean             Do not detect leftover files"
+    MSG[OPT_SCAN]="  --scan                 List leftover files without removing packages"
+    MSG[OPT_RM]="  --rm                   Delete leftover files instead of moving them to the trash"
+    MSG[OPT_AI]="  --ai <provider[:model]>
+                         AI provider and model for this run"
+    MSG[OPT_AI_MODEL]="  --ai-model <model>     AI model for this run"
+    MSG[OPT_NO_AI]="  --no-ai                Disable AI for this run"
+    MSG[ERR_FZF]="Error: fzf not found. Install it with: sudo pacman -S fzf"
+    MSG[REMOVING_PAC]=">> Removing packages:"
+    MSG[REMOVING_FPK]=">> Removing Flatpak apps:"
+    MSG[HEADER]="Tab:select | Enter:remove | Alt+C:remove and clean up | Ctrl+R:refresh | Esc:quit"
+    MSG[CLEAN_ASK_TITLE]="Leftover detection"
     MSG[CLEAN_ASK_BODY]="Removing: %s"
-    MSG[CLEAN_ASK_HINT]="Find config/cache/data in HOME that belong to these packages; selected items are trashed after a successful removal. Enter m to change the AI."
+    MSG[CLEAN_ASK_HINT]="Selected files are moved to the trash after removal."
     MSG[CLEAN_ASK_MODEL]="Current AI: %s"
-    MSG[CLEAN_ASK_PROMPT]="Detect leftovers with AI? [Y/n/m] "
-    MSG[AI_UNAVAILABLE]="AI unavailable (no usable provider); leftovers will be listed by name heuristics only. Run 'pac config' to set one up."
-    MSG[AI_OFF]="AI features are off; skipping leftover detection (pass --clean or --scan for the name-heuristic pass)."
-    MSG[AI_OFF_SCAN]="AI features are off; listing leftovers by name heuristics only."
-    MSG[COLLECTING]=">> Collecting..."
-    MSG[TOKENS]="Tokens:"
+    MSG[CLEAN_ASK_PROMPT]="Detect leftover files? [Y/n/m] (m: set up the provider and model) "
+    MSG[AI_UNAVAILABLE]="No usable AI provider found; matching by name only. Run 'pac config' to set one up."
+    MSG[AI_OFF]="AI features are off; leftover detection was skipped."
+    MSG[AI_OFF_SCAN]="AI features are off; matching leftover files by name only."
+    MSG[COLLECTING]=">> Collecting package information..."
+    MSG[TOKENS]="Keywords:"
     MSG[CANDIDATES]="Candidates: %s"
-    MSG[NO_CANDIDATES]="No related leftovers found in HOME."
-    MSG[AI_FAILED]="AI detection failed; falling back to name heuristics."
+    MSG[NO_CANDIDATES]="No leftover files found."
+    MSG[AI_FAILED]="AI detection failed; matching by name only."
     MSG[AI_NOTES]=">> AI notes"
-    MSG[PICK_HEADER]="Tab:toggle | Enter:confirm | Esc:skip cleanup | high-confidence items preselected"
-    MSG[PICK_PROMPT]="leftovers> "
-    MSG[PICK_NONE]="No leftovers selected."
-    MSG[PICKED]=">> Leftovers (trashed after a successful removal, %s item(s))"
-    MSG[PICKED_RM]=">> Leftovers (deleted after a successful removal, %s item(s))"
-    MSG[SCAN_DONE]="Scan-only mode: nothing was removed or deleted."
+    MSG[PICK_HEADER]="Tab:select | Enter:confirm | Esc:skip cleanup"
+    MSG[PICK_PROMPT]="Leftover files> "
+    MSG[PICK_NONE]="No leftover files selected."
+    MSG[PICKED]=">> To be moved to the trash after removal (%s)"
+    MSG[PICKED_RM]=">> To be deleted after removal (%s)"
+    MSG[SCAN_DONE]="Scan complete."
     MSG[CONFIRM_REMOVE]="Continue with removal? [Y/n] "
     MSG[CANCELLED]="Cancelled."
-    MSG[REMOVE_FAILED]="Removal did not complete successfully; leftovers were left untouched."
-    MSG[TRASHING]=">> Processing leftovers"
-    MSG[TRASHED]="Trashed:"
+    MSG[REMOVE_FAILED]="The removal did not complete. Leftover files were kept."
+    MSG[TRASHING]=">> Cleaning up leftover files"
+    MSG[TRASHED]="Moved to the trash:"
     MSG[DELETED]="Deleted:"
-    MSG[TRASH_FAILED]="Failed:"
-    MSG[TRASH_BACKEND]="trash:"
-    MSG[DONE]="Done: %s item(s) processed"
+    MSG[TRASH_FAILED]="Could not clean up:"
+    MSG[TRASH_BACKEND]="Trash:"
+    MSG[DONE]="Cleaned up: %s"
     MSG[SRC_AI]="AI"
     MSG[SRC_HEURISTIC]="name match"
     MSG[SRC_AI_EXTRA]="found by AI"
     MSG[CONF_HIGH]="high"
     MSG[CONF_MEDIUM]="medium"
     MSG[CONF_LOW]="low"
+    MSG[USAGE]="Usage: pacr [options] [query]"
+    MSG[ERR_ARG]="Error: %s requires an argument."
+    MSG[ERR_OPT]="Error: invalid option %s. See pacr --help."
 fi
 
 # --- 3. 参数解析 ---
@@ -212,18 +207,14 @@ while [[ $# -gt 0 ]]; do
         --scan) SCAN_ONLY=true; CLEAN_MODE="yes"; shift ;;
         --rm) USE_RM=true; shift ;;
         --ai)
-            [[ -n "${2:-}" ]] || { echo "Error: --ai requires <provider[:model]>." >&2; exit 1; }
+            [[ -n "${2:-}" ]] || { printf "${MSG[ERR_ARG]}\n" "$1" >&2; exit 1; }
             AI_SPEC="$2"; shift 2 ;;
         --ai-model)
-            [[ -n "${2:-}" ]] || { echo "Error: --ai-model requires a model value." >&2; exit 1; }
+            [[ -n "${2:-}" ]] || { printf "${MSG[ERR_ARG]}\n" "$1" >&2; exit 1; }
             AI_MODEL_OVERRIDE="$2"; shift 2 ;;
         --) shift; QUERY_ARGS+=("$@"); break ;;
         -*)
-            if [[ "$IS_CHINESE_LOCALE" == true ]]; then
-                echo "错误：不认识的选项 $1。pacr --help 可以查看用法。" >&2
-            else
-                echo "Error: unknown option $1. See pacr --help." >&2
-            fi
+            printf "${MSG[ERR_OPT]}\n" "$1" >&2
             exit 1 ;;
         *) QUERY_ARGS+=("$1"); shift ;;
     esac
@@ -249,7 +240,9 @@ fi
 # --- 5. 帮助信息拦截 ---
 if [ "$SHOW_HELP" = true ]; then
     cat <<EOF
-Usage: ${0##*/} [options] [query]
+${MSG[USAGE]}
+
+${MSG[DESC]}
 
 ${MSG[OPTS]}
 ${MSG[OPT_HELP]}
@@ -260,20 +253,6 @@ ${MSG[OPT_RM]}
 ${MSG[OPT_AI]}
 ${MSG[OPT_AI_MODEL]}
 ${MSG[OPT_NO_AI]}
-
-Description:
-  ${MSG[DESC]}
-
-${MSG[FEAT]}
-  ${MSG[FEAT_1]}
-  ${MSG[FEAT_2]}
-  ${MSG[FEAT_3]}
-  ${MSG[FEAT_4]}
-
-${MSG[EX]}
-  ${0##*/} firefox        # 搜索并卸载 'firefox' (无缝跨越两端)
-  ${0##*/} --scan qq      # 只看看 qq 在家目录留了什么
-  ${0##*/}                # 列出所有已安装的包
 EOF
     exit 0
 fi
@@ -544,6 +523,7 @@ load_ai_lib() {
     # shellcheck source=/dev/null
     source "$AI_LIB"
     ai_init || return 1
+    [[ -n "$AI_SPEC$AI_MODEL_OVERRIDE" ]] || ai_first_run
     if ! ai_enabled; then
         AI_OFF=true
         return 1
@@ -553,7 +533,7 @@ load_ai_lib() {
         ai_resolve >/dev/null 2>&1 || return 1
         spec="${AI_PROVIDER_ID}:${AI_MODEL_OVERRIDE}"
     fi
-    ai_resolve "$spec" || return 1
+    ai_resolve "$spec" 2>/dev/null || return 1
     AI_LOADED=true
 }
 
@@ -620,13 +600,12 @@ human_size() {
 
 pick_leftovers() {
     # fzf 勾选；输出选中的路径到 $PICK_FILE。高置信度项预选。
-    local rows preselect="" n=0 i conf label src_label color
+    local rows preselect conf label src_label color
     : > "$PICK_FILE"
     rows=$(while IFS= read -r line; do
-        n=$((n + 1))
         conf=$(jq -r '.confidence' <<< "$line")
         case "$conf" in
-            high) label="${MSG[CONF_HIGH]}"; color=$'\033[31m'; preselect="${preselect}+pos(${n})+select" ;;
+            high) label="${MSG[CONF_HIGH]}"; color=$'\033[31m' ;;
             medium) label="${MSG[CONF_MEDIUM]}"; color=$'\033[33m' ;;
             *) label="${MSG[CONF_LOW]}"; color=$'\033[90m' ;;
         esac
@@ -639,8 +618,9 @@ pick_leftovers() {
             "$(jq -r '.path' <<< "$line")" "$color" "$label" "$(human_size "$(jq -r '.bytes' <<< "$line")")" \
             "$(jq -r '.path' <<< "$line" | sed "s#^$HOME#~#")" "$src_label" "$(jq -r '.reason' <<< "$line")"
     done < "$FINAL_FILE")
-    local bind="start:first"
-    [[ -z "$preselect" ]] || bind="start:${preselect#+}+first"
+    # 用 load 而不是 start：start 触发时列表可能还没载入，选不中任何一项
+    preselect=$(jq -rn 'foreach inputs as $i (0; . + 1; select($i.confidence == "high") | "pos(\(.))+select+")' "$FINAL_FILE" | tr -d '\n')
+    local bind="load:${preselect}first"
     printf '%s\n' "$rows" | fzf --multi --ansi --delimiter='\t' --with-nth=2.. \
         --height=70% --layout=reverse --border --tiebreak=index \
         --header "${MSG[PICK_HEADER]}" --prompt "${MSG[PICK_PROMPT]}" \
@@ -848,6 +828,9 @@ if [[ "$CLEAN_MODE" != "no" ]]; then
         elif [[ "$AI_LOADED" != true ]]; then
             echo -e "\033[33m${MSG[AI_UNAVAILABLE]}\033[0m" >&2
         fi
+    elif [[ "$AI_LOADED" == true && "${AI_JUST_ENABLED:-false}" == true ]]; then
+        # 刚在首次引导里启用了 AI，不重复询问
+        DO_CLEAN=true
     else
         while true; do
             echo -e "\n\033[35m╭─ ${MSG[CLEAN_ASK_TITLE]}\033[0m"

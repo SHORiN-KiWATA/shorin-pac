@@ -45,11 +45,32 @@ aur_gray() { printf '\033[90m%s\033[0m\n' "$*"; }
 
 aur_pacman() {
     # 需要 root 的 pacman 操作；本身就是 root 时不套 sudo
+    [[ "${NOCONFIRM:-false}" != true ]] || set -- "$1" --noconfirm "${@:2}"
     if (( EUID == 0 )); then
         LC_ALL="$ORIGINAL_LANG" pacman "$@"
     else
         LC_ALL="$ORIGINAL_LANG" sudo pacman "$@"
     fi
+}
+
+pac_read() {
+    # pac_read 变量名：读一个回答。--noconfirm 时不等输入，给空回答，由调用方按默认选项处理
+    if [[ "${NOCONFIRM:-false}" == true ]]; then
+        echo
+        printf -v "$1" '%s' ""
+        return 0
+    fi
+    read -r "${1?}"
+}
+
+pac_read_risky() {
+    # 默认是「不」的问题（中高风险、没有审查过）：必须有人在终端里回答，yes | pac 不算同意
+    if [[ "${NOCONFIRM:-false}" != true && ! -t 0 ]]; then
+        echo
+        printf -v "$1" '%s' ""
+        return 0
+    fi
+    pac_read "$1"
 }
 
 aur_valid_name() {
@@ -288,7 +309,7 @@ aur_pick_provider() {
             printf "  %d) %s %s \033[90m(%s %s)\033[0m\n" "$((i + 1))" "$name" "$ver" "${MSG[AUR_VOTES]}" "$votes"
         done
         printf '%s' "${MSG[AUR_PROVIDER_PROMPT]}"
-        read -r answer || answer=1
+        pac_read answer || answer=1
         [[ "$answer" =~ ^[0-9]+$ ]] && (( answer >= 1 && answer <= ${#ok[@]} )) || answer=1
     fi
     IFS=$'\t' read -r AUR_PICK_NAME ver AUR_PICK_BASE votes <<< "${ok[answer - 1]}"
@@ -399,6 +420,12 @@ aur_prune_plan() {
     AUR_BASE_LIST=("${keep[@]}")
 }
 
+aur_not_found() {
+    # 用镜像时补一句：查不到不等于不存在，VAUR 会移除它判为不安全的包
+    printf "${MSG[AUR_ERR_NOT_FOUND]}\n" "$1" >&2
+    [[ "$AUR_URL" == "$AUR_OFFICIAL_URL" ]] || printf "\033[33m${MSG[AUR_NOT_ON_MIRROR]}\033[0m\n" "$AUR_URL" >&2
+}
+
 aur_resolve() {
     # aur_resolve TARGET...：规划要装的所有 AUR 包（含 AUR 依赖），结果在 AUR_BASE_* 里。
     # 某个包解析不了时只跳过它和依赖它的包（记进 AUR_UNRESOLVED），一个都装不了才返回 1。
@@ -412,7 +439,7 @@ aur_resolve() {
     for name in "$@"; do
         base=$(jq -r --arg n "$name" 'first(.[] | select(.Name == $n) | .PackageBase) // empty' <<< "$info")
         if [[ -z "$base" ]]; then
-            printf "${MSG[AUR_ERR_NOT_FOUND]}\n" "$name" >&2
+            aur_not_found "$name"
             continue
         fi
         AUR_IS_TARGET[$name]=1
@@ -589,7 +616,7 @@ aur_preflight() {
     fi
     if ! pacman -T base-devel >/dev/null 2>&1; then
         printf "\033[33m%s\033[0m" "${MSG[AUR_ASK_BASE_DEVEL]}"
-        read -r answer || answer=n
+        pac_read answer || answer=n
         case "${answer:-Y}" in
             y|Y|yes|YES) aur_pacman -S --needed base-devel || return 1 ;;
             *) return 1 ;;
@@ -610,7 +637,7 @@ aur_pgp_keys() {
     printf "\n\033[33m${MSG[AUR_PGP_ASK]}\033[0m\n" "$base"
     printf '   %s\n' "${missing[@]}"
     printf '%s' "${MSG[AUR_PGP_PROMPT]}"
-    read -r answer || answer=n
+    pac_read answer || answer=n
     case "${answer:-Y}" in
         y|Y|yes|YES) ;;
         *) return 1 ;;
@@ -670,7 +697,7 @@ aur_build_one() {
         if [[ " ${wanted[*]} " == *" $n "* ]]; then
             picked+=("$f")
             # 新装的依赖记成「作为依赖安装」；已经装着的包保持原来的安装原因
-            if [[ -z "${AUR_IS_TARGET[$n]:-}" ]] && ! pacman -Qq -- "$n" >/dev/null 2>&1; then
+            if [[ -z "${AUR_IS_TARGET[$n]:-}" || "${AUR_ASDEPS:-false}" == true ]] && ! pacman -Qq -- "$n" >/dev/null 2>&1; then
                 asdeps+=("$n")
             fi
         fi
@@ -763,6 +790,7 @@ aur_outdated() {
     done < <(pacman -Qm)
     (( ${#names[@]} )) || return 0
     mapfile -t ignore < <(pacman-conf IgnorePkg 2>/dev/null || true)
+    ignore+=("${AUR_IGNORE[@]:-}")   # 命令行上的 --ignore
     info=$(aur_rpc_info "${names[@]}") || return 1
     while IFS=$'\t' read -r name remote; do
         [[ -n "${have[$name]:-}" ]] || continue
@@ -778,6 +806,69 @@ aur_outdated() {
     done < <(jq -r '.[] | [.Name, .Version] | @tsv' <<< "$info")
 }
 
+# --- pac -S / -Ss / -Sc 用到的查询和清理 ---
+
+aur_in_repos() {
+    # 官方源能不能提供这个目标：包名、软件组、provides、repo/包名 都算
+    pacman -Sddp --noconfirm --print-format '%n' -- "$1" >/dev/null 2>&1 </dev/null
+}
+
+aur_search() {
+    # aur_search QUIET TERM...：搜 AUR 的包名和描述，多个词要同时满足，按票数从高到低。没有结果返回 1
+    local quiet="$1" term longest="" res err installed c_repo="" c_name="" c_ver="" c_tag="" c_off=""
+    shift
+    # RPC 一次只能搜一个词：用最长的去搜，其余的在本地筛
+    for term in "$@"; do (( ${#term} > ${#longest} )) && longest="$term"; done
+    if ! res=$(aur_curl --get --data-urlencode "by=name-desc" "$AUR_URL/rpc/v5/search/$(jq -rn --arg t "$longest" '$t | @uri')"); then
+        printf "${MSG[AUR_ERR_RPC]}\n" "$AUR_URL" >&2
+        return 1
+    fi
+    err=$(jq -r 'select(.type == "error") | .error' <<< "$res")
+    if [[ -n "$err" ]]; then
+        printf "${MSG[AUR_SEARCH_FAIL]}\n" "$err" >&2
+        return 1
+    fi
+    if [[ -t 1 ]]; then
+        c_repo=$'\033[1;35m' c_name=$'\033[0;1m' c_ver=$'\033[1;32m' c_tag=$'\033[1;36m' c_off=$'\033[0m'
+    fi
+    installed=$(pacman -Q)
+    jq -r --arg quiet "$quiet" --rawfile inst <(printf '%s' "$installed") --arg label "${MSG[INSTALLED]}" --arg votes "${MSG[AUR_VOTES]}" \
+        --arg cr "$c_repo" --arg cn "$c_name" --arg cv "$c_ver" --arg ct "$c_tag" --arg c0 "$c_off" '
+        def clean: gsub("\\p{Cc}+"; " ");
+        ($inst | split("\n") | map(split(" ") | {(.[0]): .[1]}) | add // {}) as $have
+        | ($ARGS.positional | map(ascii_downcase)) as $terms
+        | [ .results[] | ((.Name + " " + (.Description // "")) | ascii_downcase) as $text
+            | select(all($terms[]; . as $t | $text | contains($t))) ]
+        | if length == 0 then halt_error(1) else sort_by(-.NumVotes)[] end
+        | if $quiet == "true" then .Name else
+            "\($cr)aur/\($cn)\(.Name | clean) \($cv)\(.Version | clean)\($c0) (\($votes) \(.NumVotes))"
+            + (if $have[.Name] then " \($ct)\($label)\($c0)" else "" end)
+            + "\n    \((.Description // "") | clean)" end
+    ' --args -- "$@" <<< "$res" 2>/dev/null
+}
+
+aur_clean_cache() {
+    # aur_clean_cache ALL：问过以后清掉构建目录；ALL=true（-Scc）时连同下载的源码和包列表
+    local all="$1" answer="" size p
+    local -a paths=("$AUR_BUILD_ROOT") found=()
+    [[ "$all" != true ]] || paths+=("$AUR_SRC_ROOT" "$CACHE_DIR/aur_packages.gz.txt")
+    for p in "${paths[@]}"; do [[ -e "$p" ]] && found+=("$p"); done
+    if (( ${#found[@]} == 0 )); then
+        echo "${MSG[AUR_CLEAN_EMPTY]}"
+        return 0
+    fi
+    size=$(du -shc -- "${found[@]}" 2>/dev/null | tail -n 1 | cut -f1)
+    printf '\n%s\n' "${MSG[AUR_CLEAN_LIST]}"
+    printf '   %s\n' "${found[@]}"
+    # shellcheck disable=SC2059
+    printf "${MSG[AUR_CLEAN_ASK]}" "$size"
+    pac_read answer || answer=n
+    case "${answer:-Y}" in y|Y|yes|YES) ;; *) return 0 ;; esac
+    # Go 的模块缓存是只读目录，不先加上写权限删不掉
+    chmod -R u+w -- "${found[@]}" 2>/dev/null || true
+    rm -rf -- "${found[@]}"
+}
+
 # --- fzf 预览 ---
 
 aur_preview() {
@@ -786,7 +877,7 @@ aur_preview() {
     aur_valid_name "$pkg" || return 0
     if [[ ! -s "$cache" ]]; then
         info=$(aur_rpc_info "$pkg") || { printf "${MSG[AUR_ERR_RPC]}\n" "$AUR_URL"; return 0; }
-        printf '%s' "$info" > "$cache" 2>/dev/null || true
+        { printf '%s' "$info" > "$cache"; } 2>/dev/null || true
     else
         info=$(< "$cache")
     fi
