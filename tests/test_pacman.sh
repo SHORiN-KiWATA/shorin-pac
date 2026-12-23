@@ -14,7 +14,7 @@ mkdir "$WORK/bin"
 cat > "$WORK/bin/pacman" <<'SH'
 #!/usr/bin/env bash
 case "$*" in
-    -Qm) echo "sptest-clean 0.5-1"; echo "sptest-lib 1.0-1" ;;
+    -Qm) printf '%s\n' "sptest-clean 0.5-1" "sptest-lib 1.0-1" "sptest-gone 1.0-1" "sptest-gone-debug 1.0-1" ;;
     "-Q -- sptest-lib") echo "sptest-lib 1.0-1" ;;
     -Qu*) echo "bash 1-1 -> 2-1" ;;
     *) exec /usr/bin/pacman "$@" ;;
@@ -76,3 +76,6 @@ is "官方源没有升级成功时不动 AUR" "$?:$(built)" "1:"
 reset; "$PAC" -Sua --noconfirm > /dev/null 2>&1 < /dev/null
 hasnt "-Sua 不升级官方源" "$(cat "$STUB_LOG")" "-Su"
 is "-Sua 升级 AUR" "$(built)" sptest-clean
+is "升级时列出 AUR 中没有的软件包" "$("$PAC" -Sua --noconfirm 2>&1 < /dev/null | plain | grep '^警告')" "警告：不在 AUR 中的软件包：sptest-gone"
+hasnt "--ignore 的软件包不提示" "$("$PAC" -Sua --noconfirm --ignore sptest-gone 2>&1 < /dev/null)" "不在 AUR 中"
+hasnt "-Qu 不提示" "$("$PAC" -Qua 2>&1)" "不在 AUR 中"

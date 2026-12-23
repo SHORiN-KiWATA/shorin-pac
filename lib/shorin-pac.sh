@@ -122,14 +122,14 @@ ai_msg() {
             ERR_JSON) printf '%s' "Error: could not parse the AI response." ;;
             RETRY) printf '%s' "Retrying..." ;;
             RETRY_JSON) printf '%s' "Could not parse the AI response; retrying..." ;;
-            ERR_BINARY) printf '%s' "Error: command not found:" ;;
-            ERR_NO_KEY) printf '%s' "Error: no API key configured:" ;;
+            ERR_BINARY) printf '%s' "Error: command not found: " ;;
+            ERR_NO_KEY) printf '%s' "Error: no API key configured: " ;;
             SELECT_HEADER) printf '%s' "Provider | Enter:select | Esc:cancel | ● current" ;;
             TAG_CLI) printf '%s' "local command-line tool" ;;
             TAG_AGENT) printf '%s' "uses the current model of %s" ;;
             TAG_IMPORT) printf '%s' "imported from %s" ;;
             TAG_USER) printf '%s' "added" ;;
-            SELECTED) printf '%s' "Selected:" ;;
+            SELECTED) printf '%s' "Selected: " ;;
             RATE_LIMIT) printf '%s' "Too many requests (429). Try again later or switch to another provider." ;;
             SETUP_TITLE) printf '%s' "AI features" ;;
             SETUP_BODY) printf '%s\n' "AUR packages are uploaded by users and may pose security risks." "AI review is recommended. AI can also check for leftover files when you remove packages." "Choosing n turns the AI features off. Turn them on again in 'pac config'." ;;
@@ -689,7 +689,7 @@ ai_http_openai() {
     local base key url body resp
     base=$(jq -r '.base_url' <<< "$AI_PROVIDER_JSON")
     key=$(ai_resolve_key "$(jq -r '.api_key' <<< "$AI_PROVIDER_JSON")")
-    [[ -n "$key" ]] || { echo "$(ai_msg ERR_NO_KEY) $AI_PROVIDER_ID" >&2; return 1; }
+    [[ -n "$key" ]] || { echo "$(ai_msg ERR_NO_KEY)$AI_PROVIDER_ID" >&2; return 1; }
     body="${out}.req"; resp="${out}.resp"
     jq -n --arg model "$AI_MODEL" --rawfile sys "$sys" --rawfile user "$user" \
         '{model:$model, stream:false, messages:[{role:"system",content:$sys},{role:"user",content:$user}]}' > "$body"
@@ -715,7 +715,7 @@ ai_http_openai_responses() {
     local base key url body resp
     base=$(jq -r '.base_url' <<< "$AI_PROVIDER_JSON")
     key=$(ai_resolve_key "$(jq -r '.api_key' <<< "$AI_PROVIDER_JSON")")
-    [[ -n "$key" ]] || { echo "$(ai_msg ERR_NO_KEY) $AI_PROVIDER_ID" >&2; return 1; }
+    [[ -n "$key" ]] || { echo "$(ai_msg ERR_NO_KEY)$AI_PROVIDER_ID" >&2; return 1; }
     body="${out}.req"; resp="${out}.resp"
     jq -n --arg model "$AI_MODEL" --rawfile sys "$sys" --rawfile user "$user" \
         '{model:$model, instructions:$sys, input:$user, store:false}' > "$body"
@@ -740,7 +740,7 @@ ai_http_anthropic() {
     base=$(jq -r '.base_url' <<< "$AI_PROVIDER_JSON")
     [[ -n "$base" ]] || base="https://api.anthropic.com"
     key=$(ai_resolve_key "$(jq -r '.api_key' <<< "$AI_PROVIDER_JSON")")
-    [[ -n "$key" ]] || { echo "$(ai_msg ERR_NO_KEY) $AI_PROVIDER_ID" >&2; return 1; }
+    [[ -n "$key" ]] || { echo "$(ai_msg ERR_NO_KEY)$AI_PROVIDER_ID" >&2; return 1; }
     body="${out}.req"; resp="${out}.resp"
     jq -n --arg model "$AI_MODEL" --rawfile sys "$sys" --rawfile user "$user" \
         '{model:$model, max_tokens:8192, system:$sys, messages:[{role:"user",content:$user}]}' > "$body"
@@ -766,7 +766,7 @@ ai_http_report_failure() {
 # CLI 后端
 # 约定：cwd = WORKDIR（AUR 构建目录 / 家目录），提示词从 stdin 或参数进，
 # 结果文本写到 OUT。AI_ALLOW_TOOLS 开和关时各后端实际给到什么工具并不一样，
-# README 的「AI 可使用的工具」有一张表，改这里的参数时一起改。
+# docs/zh/ai.md 的「AI 可以使用的工具」有一张表，改这里的参数时一起改。
 # ------------------------------------------------------------------------------
 
 ai_cli_run() {
@@ -787,7 +787,7 @@ ai_cli_fail() {
 ai_cli_claude() {
     local sys="$1" user="$2" out="$3" workdir="$4" bin log
     bin=$(ai_provider_binary "$AI_PROVIDER_JSON")
-    command -v "$bin" >/dev/null 2>&1 || { echo "$(ai_msg ERR_BINARY) $bin" >&2; return 1; }
+    command -v "$bin" >/dev/null 2>&1 || { echo "$(ai_msg ERR_BINARY)$bin" >&2; return 1; }
     log="${out}.log"; : > "$log"
     local -a args=(-p --output-format text --no-session-persistence --strict-mcp-config --model "$AI_MODEL" --system-prompt "$(<"$sys")")
     if [[ "$AI_ALLOW_TOOLS" == true ]]; then
@@ -805,7 +805,7 @@ ai_cli_claude() {
 ai_cli_codex() {
     local sys="$1" user="$2" out="$3" workdir="$4" bin log
     bin=$(ai_provider_binary "$AI_PROVIDER_JSON")
-    command -v "$bin" >/dev/null 2>&1 || { echo "$(ai_msg ERR_BINARY) $bin" >&2; return 1; }
+    command -v "$bin" >/dev/null 2>&1 || { echo "$(ai_msg ERR_BINARY)$bin" >&2; return 1; }
     log="${out}.log"; : > "$log"
     local -a args=(exec --ephemeral --ignore-user-config --skip-git-repo-check --color never
                    -s read-only -C "$workdir" -m "$AI_MODEL"
@@ -825,7 +825,7 @@ ai_cli_agy() {
     # 取 result 帧的 response。system 提示词与 user 文本合并成一条消息（agy 无 system 参数）。
     local sys="$1" user="$2" out="$3" workdir="$4" bin log payload stream rc=0
     bin=$(ai_provider_binary "$AI_PROVIDER_JSON")
-    command -v "$bin" >/dev/null 2>&1 || { echo "$(ai_msg ERR_BINARY) $bin" >&2; return 1; }
+    command -v "$bin" >/dev/null 2>&1 || { echo "$(ai_msg ERR_BINARY)$bin" >&2; return 1; }
     log="${out}.log"; : > "$log"
     payload="${out}.payload"; stream="${out}.stream"
     # agy 的输入行是 {"event":"user","message":{"content":[...]}}（不是 claude 的 "type"），
@@ -864,7 +864,7 @@ ai_cli_agy() {
 ai_cli_opencode() {
     local sys="$1" user="$2" out="$3" workdir="$4" bin log
     bin=$(ai_provider_binary "$AI_PROVIDER_JSON")
-    command -v "$bin" >/dev/null 2>&1 || { echo "$(ai_msg ERR_BINARY) $bin" >&2; return 1; }
+    command -v "$bin" >/dev/null 2>&1 || { echo "$(ai_msg ERR_BINARY)$bin" >&2; return 1; }
     log="${out}.log"; : > "$log"
     # 按 opencode 2.x 的命令行来：run 没有了 --pure / --dir，换成 --standalone —— 起一个
     # 随进程退出的私有 server，不去连、也不拉起那个常驻的后台服务。
@@ -898,7 +898,7 @@ ai_cli_litemiyu() {
     # 每调一次 LiteMiyu 会留下一个会话（它的 ask 没有不保存的选项）。
     local sys="$1" user="$2" out="$3" workdir="$4" bin log
     bin=$(ai_provider_binary "$AI_PROVIDER_JSON")
-    command -v "$bin" >/dev/null 2>&1 || { echo "$(ai_msg ERR_BINARY) $bin" >&2; return 1; }
+    command -v "$bin" >/dev/null 2>&1 || { echo "$(ai_msg ERR_BINARY)$bin" >&2; return 1; }
     log="${out}.log"; : > "$log"
     local -a args=(ask --format text)
     [[ "$AI_ALLOW_TOOLS" == true ]] || args+=(--bare)
@@ -915,7 +915,7 @@ ai_cli_miyu() {
     #   --from shorin-pac     告诉 Miyu 是谁在调它
     local sys="$1" user="$2" out="$3" workdir="$4" bin log
     bin=$(ai_provider_binary "$AI_PROVIDER_JSON")
-    command -v "$bin" >/dev/null 2>&1 || { echo "$(ai_msg ERR_BINARY) $bin" >&2; return 1; }
+    command -v "$bin" >/dev/null 2>&1 || { echo "$(ai_msg ERR_BINARY)$bin" >&2; return 1; }
     log="${out}.log"; : > "$log"
     local -a args=(ask --format text --no-persona --no-memory --from shorin-pac)
     [[ "$AI_ALLOW_TOOLS" == true ]] || args+=(--preset none)
@@ -1239,7 +1239,7 @@ ai_select_interactive() {
     done
     AI_PROVIDER_JSON=""
     ai_resolve "$(ai_config_get '.selected.provider + ":" + .selected.model')"
-    echo -e "\033[36m$(ai_msg SELECTED)\033[0m $(ai_describe_selection)"
+    echo -e "\033[36m$(ai_msg SELECTED)\033[0m$(ai_describe_selection)"
 }
 
 # ------------------------------------------------------------------------------
@@ -1256,7 +1256,8 @@ ai_first_run() {
     # 旧版本的 public 供应商已移除，选过它的等于没有选过
     [[ "$(ai_config_get '(.ai_setup_done == true) or (.ai_enabled == false) or ((.selected.provider // "") | IN("", "public") | not)')" == false ]] || return 0
     while true; do
-        echo -e "\n\033[35m╭─ $(ai_msg SETUP_TITLE)\033[0m"
+        echo
+        echo -e "\033[35m╭─ $(ai_msg SETUP_TITLE)\033[0m"
         while IFS= read -r line; do echo -e "\033[35m│\033[0m $line"; done < <(ai_msg SETUP_BODY)
         printf '\033[35m╰─\033[0m %s' "$(ai_msg SETUP_ENABLE)"
         read -r answer || { echo; return 0; }
@@ -1295,6 +1296,7 @@ config_msg() {
             AUR_CHECKING) printf '%s' "正在检查" ;;
             AUR_CHECK_FAIL) printf '%s' "错误：无法使用此地址，配置未更改。" ;;
             AUR_SAVED) printf '%s' "AUR 地址已更改为：" ;;
+            AUR_VAUR_NOTE) printf '%s' "使用 VAUR 时，安装 AUR 软件包不进行 AI 审查。" ;;
             AUR_ENV_OVERRIDE) printf '%s' "注意：环境变量 SHORIN_PAC_AUR_URL 优先于此设置：" ;;
             SHOW_AUR) printf '%s' "AUR 地址" ;;
             M_QUIT) printf '%s' "退出" ;;
@@ -1338,26 +1340,27 @@ config_msg() {
             AUR_BAD_URL) printf '%s' "Error: the AUR address must start with http:// or https://." ;;
             AUR_CHECKING) printf '%s' "Checking" ;;
             AUR_CHECK_FAIL) printf '%s' "Error: this address cannot be used. The settings were not changed." ;;
-            AUR_SAVED) printf '%s' "AUR address changed to:" ;;
-            AUR_ENV_OVERRIDE) printf '%s' "Note: the environment variable SHORIN_PAC_AUR_URL overrides this setting:" ;;
+            AUR_SAVED) printf '%s' "AUR address changed to: " ;;
+            AUR_VAUR_NOTE) printf '%s' "With VAUR, AUR packages are installed without AI review." ;;
+            AUR_ENV_OVERRIDE) printf '%s' "Note: the environment variable SHORIN_PAC_AUR_URL overrides this setting: " ;;
             SHOW_AUR) printf '%s' "AUR address" ;;
             M_QUIT) printf '%s' "Quit" ;;
-            CURRENT) printf '%s' "Current:" ;;
+            CURRENT) printf '%s' "Current: " ;;
             ON) printf '%s' "on" ;;
             OFF) printf '%s' "off" ;;
             AI_OFF_HINT) printf '%s' "AI features are off." ;;
             SHOW_AI) printf '%s' "AI features" ;;
             REMOVE_HEADER) printf '%s' "Remove a provider | Enter:confirm | Esc:cancel" ;;
             REMOVE_NONE) printf '%s' "There are no providers to remove." ;;
-            REMOVED) printf '%s' "Removed:" ;;
-            TEST_SENDING) printf '%s' "Testing:" ;;
-            TEST_OK) printf '%s' "Test passed:" ;;
+            REMOVED) printf '%s' "Removed: " ;;
+            TEST_SENDING) printf '%s' "Testing: " ;;
+            TEST_OK) printf '%s' "Test passed: " ;;
             TEST_FAIL) printf '%s' "Error: the test failed." ;;
             SHOW_SELECTED) printf '%s' "Current AI" ;;
             SHOW_CUSTOM) printf '%s' "Added providers" ;;
             SHOW_CONFIG) printf '%s' "Config file" ;;
             SHOW_NONE) printf '%s' "none" ;;
-            SET_BAD) printf '%s' "Error: provider not found:" ;;
+            SET_BAD) printf '%s' "Error: provider not found: " ;;
             PRESS_ENTER) printf '%s' "Press Enter to continue..." ;;
             USAGE) printf '%s' "Usage: " ;;
             ERR_SUBCOMMAND) printf '%s' "Error: invalid subcommand: " ;;
@@ -1368,22 +1371,23 @@ config_msg() {
 }
 
 config_show() {
-    local cyan=$'\033[36m' reset=$'\033[0m'
+    local cyan=$'\033[36m' reset=$'\033[0m' colon=': '
+    [[ "$AI_IS_CN" != true ]] || colon="："
     ai_resolve >/dev/null 2>&1 || true
-    echo "${cyan}$(config_msg SHOW_AI)${reset}: $(ai_enabled && config_msg ON || config_msg OFF)"
-    echo "${cyan}$(config_msg SHOW_SELECTED)${reset}: $(ai_describe_selection 2>/dev/null || echo '-')"
-    echo "${cyan}$(config_msg SHOW_AUR)${reset}: $(config_aur_current)${SHORIN_PAC_AUR_URL:+ (SHORIN_PAC_AUR_URL)}"
-    echo "${cyan}$(config_msg SHOW_CUSTOM)${reset}: $(ai_config_get '[.providers[]? | .id + " (" + .protocol + ", " + (.models | join(", ")) + ")"] | join("; ")' | sed "s/^$/$(config_msg SHOW_NONE)/")"
-    echo "${cyan}$(config_msg SHOW_CONFIG)${reset}: $AI_CONFIG_FILE"
+    echo "${cyan}$(config_msg SHOW_AI)${reset}${colon}$(ai_enabled && config_msg ON || config_msg OFF)"
+    echo "${cyan}$(config_msg SHOW_SELECTED)${reset}${colon}$(ai_describe_selection 2>/dev/null || echo '-')"
+    echo "${cyan}$(config_msg SHOW_AUR)${reset}${colon}$(config_aur_current)${SHORIN_PAC_AUR_URL:+ (SHORIN_PAC_AUR_URL)}"
+    echo "${cyan}$(config_msg SHOW_CUSTOM)${reset}${colon}$(ai_config_get '[.providers[]? | .id + " (" + .protocol + ", " + (.models | join(", ")) + ")"] | join("; ")' | sed "s/^$/$(config_msg SHOW_NONE)/")"
+    echo "${cyan}$(config_msg SHOW_CONFIG)${reset}${colon}$AI_CONFIG_FILE"
 }
 
 config_set() {
     local spec="$1"
     if ai_resolve "$spec" && [[ "${AI_AUTO_SELECTED:-false}" != true ]]; then
         ai_config_update '.selected = {provider: $p, model: $m}' --arg p "$AI_PROVIDER_ID" --arg m "$AI_MODEL"
-        echo -e "\033[36m$(ai_msg SELECTED)\033[0m $(ai_describe_selection)"
+        echo -e "\033[36m$(ai_msg SELECTED)\033[0m$(ai_describe_selection)"
     else
-        echo "$(config_msg SET_BAD) $spec" >&2
+        echo "$(config_msg SET_BAD)$spec" >&2
         return 1
     fi
 }
@@ -1397,7 +1401,7 @@ config_remove() {
         [[ -n "$id" ]] || return 0
     fi
     ai_config_update '.providers = [.providers[] | select(.id != $id)] | if .selected.provider == $id then .selected = {provider:"", model:""} else . end' --arg id "$id"
-    echo -e "\033[33m$(config_msg REMOVED)\033[0m $id"
+    echo -e "\033[33m$(config_msg REMOVED)\033[0m$id"
 }
 
 config_toggle() {
@@ -1463,11 +1467,12 @@ config_aur_set() {
         fi
         ai_config_update '.aur_url = $u' --arg u "$url"
     fi
-    # 各个源的包不完全一样，下次打开时重新下载列表
-    rm -f -- "${AI_CACHE_DIR}/aur_packages.gz.txt"
-    echo -e "\033[32m$(config_msg AUR_SAVED)\033[0m $url"
+    # 换源后下次打开时重新下载列表
+    rm -f -- "${AI_CACHE_DIR}"/aur_packages*.gz.txt
+    echo -e "\033[32m$(config_msg AUR_SAVED)\033[0m$url"
+    [[ "$url" != https://vaur.butterfly.so ]] || echo -e "\033[90m$(config_msg AUR_VAUR_NOTE)\033[0m"
     if [[ -n "${SHORIN_PAC_AUR_URL:-}" ]]; then
-        echo -e "\033[33m$(config_msg AUR_ENV_OVERRIDE)\033[0m $SHORIN_PAC_AUR_URL"
+        echo -e "\033[33m$(config_msg AUR_ENV_OVERRIDE)\033[0m$SHORIN_PAC_AUR_URL"
     fi
 }
 
@@ -1502,14 +1507,14 @@ config_aur_menu() {
 
 config_test() {
     ai_resolve || return 1
-    echo -e "\033[90m$(config_msg TEST_SENDING)\033[0m $(ai_describe_selection)"
+    echo -e "\033[90m$(config_msg TEST_SENDING)\033[0m$(ai_describe_selection)"
     local tmp sys user out
     tmp=$(mktemp -d -t shorin-pac-test.XXXXXX)
     sys="$tmp/sys"; user="$tmp/user"; out="$tmp/out"
     printf 'You are a connectivity test. Reply with exactly the word PONG and nothing else.' > "$sys"
     printf 'ping' > "$user"
     if ai_complete "$sys" "$user" "$out" "$tmp" && [[ -s "$out" ]]; then
-        echo -e "\033[32m$(config_msg TEST_OK)\033[0m $(head -c 200 "$out" | tr -d '\n')"
+        echo -e "\033[32m$(config_msg TEST_OK)\033[0m$(head -c 200 "$out" | tr -d '\n')"
         rm -rf "$tmp"; return 0
     fi
     echo -e "\033[31m$(config_msg TEST_FAIL)\033[0m" >&2
@@ -1522,9 +1527,9 @@ config_menu() {
     while true; do
         ai_resolve >/dev/null 2>&1 || true
         choice=$(printf '%s\n' \
-            "ai	$(config_msg M_AI)	$(config_msg CURRENT) $(ai_enabled && config_msg ON || config_msg OFF)" \
-            "select	$(config_msg M_SELECT)	$(config_msg CURRENT) $(ai_describe_selection 2>/dev/null || echo -)" \
-            "aur	$(config_msg M_AUR)	$(config_msg CURRENT) $(config_aur_current)" \
+            "ai	$(config_msg M_AI)	$(config_msg CURRENT)$(ai_enabled && config_msg ON || config_msg OFF)" \
+            "select	$(config_msg M_SELECT)	$(config_msg CURRENT)$(ai_describe_selection 2>/dev/null || echo -)" \
+            "aur	$(config_msg M_AUR)	$(config_msg CURRENT)$(config_aur_current)" \
             "remove	$(config_msg M_REMOVE)	" \
             "test	$(config_msg M_TEST)	" \
             "show	$(config_msg M_SHOW)	" \

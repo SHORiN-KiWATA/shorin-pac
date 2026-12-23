@@ -21,6 +21,11 @@ aur_configured_url() {
 AUR_URL="${SHORIN_PAC_AUR_URL:-$(aur_configured_url)}"
 AUR_URL="${AUR_URL:-$AUR_OFFICIAL_URL}"
 AUR_URL="${AUR_URL%/}"
+
+aur_is_vaur() {
+    # VAUR 在发布前审查软件包，所以不再用 AI 审查。只认这一个地址，必须是 https
+    [[ "$AUR_URL" == "https://vaur.butterfly.so" ]]
+}
 AUR_ARCH="$(uname -m)"
 AUR_BUILD_ROOT="${CACHE_DIR}/build"
 AUR_SRC_ROOT="${CACHE_DIR}/sources"
@@ -302,7 +307,8 @@ aur_pick_provider() {
     fi
     answer=1
     if (( ${#ok[@]} > 1 )); then
-        printf "\n\033[35m${MSG[AUR_PROVIDER_ASK]}\033[0m\n" "$dep" "$reqby"
+        echo
+        printf "\033[35m${MSG[AUR_PROVIDER_ASK]}\033[0m\n" "$dep" "$reqby"
         local i
         for i in "${!ok[@]}"; do
             IFS=$'\t' read -r name ver base votes <<< "${ok[i]}"
@@ -420,6 +426,8 @@ aur_prune_plan() {
     AUR_BASE_LIST=("${keep[@]}")
 }
 
+aur_source_name() { if aur_is_vaur; then printf VAUR; else printf AUR; fi; }
+
 aur_not_found() {
     # 用镜像时补一句：查不到不等于不存在，VAUR 会移除它判为不安全的包
     printf "${MSG[AUR_ERR_NOT_FOUND]}\n" "$1" >&2
@@ -431,7 +439,8 @@ aur_resolve() {
     # 某个包解析不了时只跳过它和依赖它的包（记进 AUR_UNRESOLVED），一个都装不了才返回 1。
     local info name base qi=0
     aur_reset_plan
-    echo -e "\n\033[35m${MSG[AUR_RESOLVING]}\033[0m $*"
+    echo
+    echo -e "\033[35m${MSG[AUR_RESOLVING]}\033[0m$*"
     if ! info=$(aur_rpc_info "$@"); then
         printf "${MSG[AUR_ERR_RPC]}\n" "$AUR_URL" >&2
         return 1
@@ -528,7 +537,9 @@ aur_print_plan() {
         (( depth * 3 + ${#label} > width )) && width=$(( depth * 3 + ${#label} ))
     done
 
-    printf "\n\033[35m%s (%d)\033[0m\n" "${MSG[AUR_PLAN_TITLE]}" "${#AUR_BASE_ORDER[@]}"
+    echo
+
+    printf "\033[35m%s (%d)\033[0m\n" "${MSG[AUR_PLAN_TITLE]}" "${#AUR_BASE_ORDER[@]}"
     for row in "${rows[@]}"; do
         IFS=$'\x1f' read -r depth prefix base repeat <<< "$row"
         label=$(_aur_plan_label "$base")
@@ -550,6 +561,7 @@ aur_print_plan() {
     if (( ${#deps[@]} )); then
         cols=$(tput cols 2>/dev/null || echo 80)
         (( cols > 20 )) || cols=80
+        echo
         printf "\033[35m%s (%d)\033[0m\n" "${MSG[AUR_PLAN_REPO]}" "${#deps[@]}"
         printf '%s  ' "${deps[@]}" | fold -s -w $(( cols - 4 )) | sed 's/^/   /; s/ *$//'
         printf '\n'
@@ -634,7 +646,7 @@ aur_pgp_keys() {
         gpg --list-keys -- "$k" >/dev/null 2>&1 || missing+=("$k")
     done < <(aur_srcinfo "${AUR_BASE_DIR[$base]}/.SRCINFO" "" validpgpkeys)
     (( ${#missing[@]} )) || return 0
-    printf "\n\033[33m${MSG[AUR_PGP_ASK]}\033[0m\n" "$base"
+    printf "\033[33m${MSG[AUR_PGP_ASK]}\033[0m\n" "$base"
     printf '   %s\n' "${missing[@]}"
     printf '%s' "${MSG[AUR_PGP_PROMPT]}"
     pac_read answer || answer=n
@@ -672,7 +684,9 @@ aur_build_one() {
     local -a files=() picked=() asdeps=() wanted=()
     read -r -a wanted <<< "${AUR_BASE_NAMES[$base]}"
 
-    printf "\n\033[32m${MSG[AUR_BUILDING]}\033[0m\n" "$base"
+    echo
+
+    printf "\033[32m${MSG[AUR_BUILDING]}\033[0m\n" "$base"
     echo "----------------------------------------"
     aur_pgp_keys "$base" || return 1
 
@@ -735,7 +749,8 @@ aur_build_all() {
     for b in "${todo[@]}"; do repo_deps+="${AUR_BASE_REPO_DEPS[$b]}"; done
     mapfile -t deps < <(printf '%s' "$repo_deps" | awk 'NF && !seen[$0]++')
     if (( ${#deps[@]} )); then
-        echo -e "\n\033[32m${MSG[AUR_INSTALL_REPO_DEPS]}\033[0m ${deps[*]}"
+        echo
+        echo -e "\033[32m${MSG[AUR_INSTALL_REPO_DEPS]}\033[0m${deps[*]}"
         echo "----------------------------------------"
         aur_gray "\$ sudo pacman -S --needed --asdeps ${deps[*]}"
         if ! aur_pacman -S --needed --asdeps -- "${deps[@]}"; then
@@ -761,15 +776,16 @@ aur_build_all() {
         fi
     done
 
-    echo "----------------------------------------"
-    (( ${#done_pkgs[@]} )) && echo -e "\033[32m${MSG[AUR_DONE]}\033[0m ${done_pkgs[*]}"
-    (( ${#failed[@]} )) && echo -e "\033[31m${MSG[AUR_FAILED]}\033[0m ${failed[*]}"
+    echo
+    (( ${#done_pkgs[@]} )) && echo -e "\033[32m${MSG[AUR_DONE]}\033[0m${done_pkgs[*]}"
+    (( ${#failed[@]} )) && echo -e "\033[31m${MSG[AUR_FAILED]}\033[0m${failed[*]}"
 
     after=$(pacman -Qq | sort)
     mapfile -t orphans < <(comm -13 <(printf '%s\n' "$before") <(printf '%s\n' "$after") |
         grep -vxF -e '' | comm -12 - <(pacman -Qdtq 2>/dev/null | sort) || true)
     if (( ${#orphans[@]} )); then
-        echo -e "\n\033[36m${MSG[AUR_CLEANUP]}\033[0m ${orphans[*]}"
+        echo
+        echo -e "\033[36m${MSG[AUR_CLEANUP]}\033[0m${orphans[*]}"
         aur_gray "\$ sudo pacman -Rns ${orphans[*]}"
         aur_pacman -Rns -- "${orphans[@]}" || true
     fi
@@ -779,7 +795,8 @@ aur_build_all() {
 # --- 升级 ---
 
 aur_outdated() {
-    # stdout：每行 "包名 本机版本 AUR版本"，只列 AUR 上有新版本的外来包；IgnorePkg 里的跳过
+    # stdout：每行 "包名 本机版本 AUR版本"，只列 AUR 上有新版本的外来包；IgnorePkg 里的跳过。
+    # AUR 上查不到的只有 "包名 本机版本" 两项；-debug 是构建时附带的，AUR 上本来就没有，不列
     local info name local_ver remote pat skip
     local -a names=() ignore=()
     local -A have=()
@@ -800,10 +817,12 @@ aur_outdated() {
             [[ -n "$pat" && "$name" == $pat ]] && skip=true
         done
         [[ "$skip" == false ]] || continue
-        if (( $(vercmp "$remote" "${have[$name]}") > 0 )); then
+        if [[ -z "$remote" ]]; then
+            [[ "$name" == *-debug ]] || printf '%s %s\n' "$name" "${have[$name]}"
+        elif (( $(vercmp "$remote" "${have[$name]}") > 0 )); then
             printf '%s %s %s\n' "$name" "${have[$name]}" "$remote"
         fi
-    done < <(jq -r '.[] | [.Name, .Version] | @tsv' <<< "$info")
+    done < <(jq -r '(.[] | [.Name, .Version]), (($ARGS.positional - map(.Name))[] | [., ""]) | @tsv' --args -- "${names[@]}" <<< "$info")
 }
 
 # --- pac -S / -Ss / -Sc 用到的查询和清理 ---
@@ -851,17 +870,18 @@ aur_clean_cache() {
     # aur_clean_cache ALL：问过以后清掉构建目录；ALL=true（-Scc）时连同下载的源码和包列表
     local all="$1" answer="" size p
     local -a paths=("$AUR_BUILD_ROOT") found=()
-    [[ "$all" != true ]] || paths+=("$AUR_SRC_ROOT" "$CACHE_DIR/aur_packages.gz.txt")
+    [[ "$all" != true ]] || paths+=("$AUR_SRC_ROOT" "$CACHE_DIR"/aur_packages*.gz.txt)
     for p in "${paths[@]}"; do [[ -e "$p" ]] && found+=("$p"); done
     if (( ${#found[@]} == 0 )); then
         echo "${MSG[AUR_CLEAN_EMPTY]}"
         return 0
     fi
     size=$(du -shc -- "${found[@]}" 2>/dev/null | tail -n 1 | cut -f1)
-    printf '\n%s\n' "${MSG[AUR_CLEAN_LIST]}"
+    echo
+    printf '%s\n' "${MSG[AUR_CLEAN_LIST]}"
     printf '   %s\n' "${found[@]}"
     # shellcheck disable=SC2059
-    printf "${MSG[AUR_CLEAN_ASK]}" "$size"
+    printf "\n${MSG[AUR_CLEAN_ASK]}" "$size"
     pac_read answer || answer=n
     case "${answer:-Y}" in y|Y|yes|YES) ;; *) return 0 ;; esac
     # Go 的模块缓存是只读目录，不先加上写权限删不掉

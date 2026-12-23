@@ -116,3 +116,67 @@ fresh
 out=$(LC_ALL=en_US.UTF-8 run -a 'Enable AI features?' n -a '[Y/n/v]' n -- "$PAC" -S sptest-clean)
 has "英文引导" "$out" "may pose security risks"
 export PATH="$SYS_PATH"
+
+# --- 软件包列表来自所选的源 ---
+mkdir "$WORK/two"
+cat > "$WORK/two/curl" <<'FAKE'
+#!/usr/bin/env bash
+case "$*" in
+    *aur.archlinux.org/packages.gz*) echo only-in-aur | gzip ;;
+    *vaur.butterfly.so/packages.gz*) echo only-in-vaur | gzip ;;
+    *) exit 22 ;;
+esac
+FAKE
+chmod +x "$WORK/two/curl"
+listed() {
+    # listed 参数...：打开列表，显示标题里的来源和列出的 AUR 软件包
+    : > "$STUB_LOG.fzf"; rm -f "$STUB_LOG.step"
+    LC_ALL=zh_CN.UTF-8 PATH="$WORK/two:$TESTS_DIR/stubs:$PATH" FAKE_FZF_STEPS='^不选$' "$PAC" "$@" > /dev/null 2>&1 < /dev/null
+    grep -oE 'V?AUR.\[0m|only-in-v?aur' "$STUB_LOG.fzf" | sed $'s/\033\\[0m//' | LC_ALL=C sort -u | paste -sd' '
+}
+fresh; unset SHORIN_PAC_AUR_URL; rm -f "$XDG_CACHE_HOME"/shorin-pac/aur_packages*
+is "官方 AUR 的软件包列表" "$(listed)" "AUR only-in-aur"
+is "临时改用 VAUR 时，不使用官方 AUR 的列表缓存" "$(listed --aururl https://vaur.butterfly.so)" "VAUR only-in-vaur"
+is "换回官方 AUR 时，不使用 VAUR 的列表缓存" "$(listed)" "AUR only-in-aur"
+rm -f "$XDG_CACHE_HOME"/shorin-pac/aur_packages*
+
+# --- 使用 VAUR 时跳过 AI 审查 ---
+# 把 VAUR 的地址转到假服务器
+mkdir "$WORK/vaur"
+cat > "$WORK/vaur/curl" <<'FAKE'
+#!/usr/bin/env bash
+exec /usr/bin/curl "${@//https:\/\/vaur.butterfly.so/$FAKE_VAUR}"
+FAKE
+chmod +x "$WORK/vaur/curl"
+export LC_ALL=zh_CN.UTF-8 PATH="$WORK/vaur:$PATH" FAKE_VAUR="$SERVER_URL" SHORIN_PAC_AUR_URL=https://vaur.butterfly.so
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.$SERVER_URL/.insteadOf" GIT_CONFIG_VALUE_0=https://vaur.butterfly.so/
+AI_LOG="$WORK/server/ai.log"
+asked() { wc -l < "$AI_LOG"; }
+mock_ai() { fresh mock; jq --arg u "$SERVER_URL/ai" --arg k "$TEST_KEY" '.providers = [{id: "mock", display_name: "Mock", protocol: "openai-chat", base_url: $u, api_key: $k, models: ["m"]}] | .selected.model = "m"' "$CONFIG" > "$CONFIG.new" && mv "$CONFIG.new" "$CONFIG"; }
+touch "$AI_LOG"
+
+fresh; reset; before=$(asked)
+out=$(run -a '是否构建并安装' y -- "$PAC" -S sptest-clean)
+has "VAUR：说明已经过审查" "$out" "已经过 AI 审查"
+hasnt "VAUR：不询问是否启用 AI" "$out" "是否启用 AI 功能？"
+is "VAUR：不请求 AI，确认后安装" "$(asked):$(built)" "$before:sptest-clean"
+
+mock_ai; reset
+out=$(run -a '个 AUR 软件包？' y -- "$PAC" -S sptest-clean sptest-binary)
+is "VAUR：多个软件包只确认一次" "$(grep -c '是否构建并安装' <<< "$out"):$(asked):$(built)" "1:$before:sptest-binary sptest-clean"
+reset; out=$(run -a '个 AUR 软件包？' n -- "$PAC" -S sptest-clean sptest-binary)
+is "VAUR：选 n 时都不安装" "$(built)" ""
+reset; out=$(PAGER="cat" run -a '个 AUR 软件包？' v -a '个 AUR 软件包？' n -- "$PAC" -S sptest-clean sptest-binary)
+is "VAUR：输入 v 显示每个软件包的构建文件" "$(grep -cE '^pkgname=.?sptest-(clean|binary)' <<< "$out")" 2
+
+reset; out=$(run -a '是否审查？' '' -a '是否安装' n -- "$PAC" -S --ai mock sptest-clean)
+is "VAUR：使用 --ai 时仍然审查" "$(( $(asked) > before ))" 1
+
+mock_ai; reset; before=$(asked)
+for answer in n y; do
+    reset; out=$(SHORIN_PAC_AUR_URL="$SERVER_URL" run -a '是否审查？' n -a '是否构建并安装' "$answer" -- "$PAC" -S sptest-clean)
+    is "不审查时，构建之前再确认一次：$answer" "$(built)" "$([[ "$answer" == n ]] || echo sptest-clean)"
+done
+out=$(SHORIN_PAC_AUR_URL="$SERVER_URL" run -a '是否审查？' '' -a '是否安装' n -- "$PAC" -S sptest-clean)
+hasnt "其他地址不跳过 AI 审查" "$out" "已经过 AI 审查"
+is "其他地址照常审查" "$(( $(asked) > before ))" 1

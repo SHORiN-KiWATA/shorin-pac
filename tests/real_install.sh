@@ -38,7 +38,7 @@ is "AUR 依赖标记为作为依赖安装" "$(pacman -Qqd sptest-lib 2> /dev/nul
 select_aur sptest-clean sptest-nodep sptest-evil
 out=$(run "$REPO_DIR/bin/pac"); is "一批里有装不了的包，退出码是 1" "$?" 1
 is "能装的装上，高风险和解析失败的没有装" "$(installed sptest-clean sptest-nodep sptest-evil)" sptest-clean
-has "最后列出没有装上的包" "$out" ">> 未安装： sptest-nodep"
+has "最后列出没有装上的包" "$out" ">> 未安装：sptest-nodep"
 
 # 先装一个旧版本，再用 pac -u 升级
 mkdir "$WORK/old"

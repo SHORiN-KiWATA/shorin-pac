@@ -67,4 +67,6 @@ mkdir -p "$HOME/.config/bash" "$HOME/.cache/bash"
 : > "$STUB_LOG.fzf"
 out=$(FAKE_FZF='PKG: core bash 1' run -a '[Y/n]' n -- "$REPO_DIR/bin/pacr" --scan)
 high=$(grep -oE 'load:[^ ]*' "$STUB_LOG.fzf")
+has "--scan 的列表不提卸载" "$(cat "$STUB_LOG.fzf")" "Enter:检测残留"
+hasnt "--scan 结束后不说要清理" "$out" "卸载后"
 is "只默认选中高置信度的残留文件" "$(grep -oE 'pos\([0-9]+\)' <<< "$high" | wc -l)" 1
