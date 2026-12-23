@@ -10,7 +10,7 @@ out=$("$REPO_DIR/bin/pac" -x 2>&1); is "不认识的选项报错" "$?" 1
 out=$("$REPO_DIR/bin/pacr" -Rns foo 2>&1); is "pacr -Rns 报错" "$?" 1
 out=$("$REPO_DIR/bin/pac" --help 2>&1); is "pac --help 正常" "$?" 0
 has "帮助是中文" "$out" "搜索并安装软件包"
-out=$(LC_ALL=en_US.UTF-8 "$REPO_DIR/bin/pac" --help 2>&1); hasnt "英文帮助里没有中文" "$(grep -P "[\x{4e00}-\x{9fff}]" <<< "$out")" "，"
+out=$(LC_ALL=en_US.UTF-8 "$REPO_DIR/bin/pac" --help 2>&1); hasnt "英文帮助里没有中文" "$(LC_ALL=C.UTF-8 grep -P "[\x{4e00}-\x{9fff}]" <<< "$out")" "，"
 has "英文帮助是英文" "$out" "Search and install packages"
 
 # 官方源那一步失败，后面的 Flatpak 和 AUR 照样处理，最后退出码是 1

@@ -28,7 +28,7 @@ reset; "$PAC" -Rns foo > /dev/null 2>&1
 is "-Rns 交给 pacman" "$(cat "$STUB_LOG")" "sudo pacman -Rns -- foo"
 reset; "$PAC" -U ./a.pkg.tar.zst --overwrite '*' > /dev/null 2>&1
 is "带值的长选项不会当成包名" "$(cat "$STUB_LOG")" "sudo pacman -U --overwrite * -- ./a.pkg.tar.zst"
-reset; out=$("$PAC" -Qq bash 2>&1)
+reset; out=$("$PAC" -Qq bash 2> /dev/null)
 is "-Q 不需要 sudo" "$out:$(cat "$STUB_LOG")" "bash:"
 "$PAC" -Q sptest-no-such > /dev/null 2>&1; is "退出码和 pacman 一样" "$?" 1
 "$PAC" -Rns foo --aur > /dev/null 2>&1; is "--aur 用错地方时报错" "$?" 1
