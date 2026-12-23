@@ -6,7 +6,9 @@
 
 shorin-pac is a terminal TUI package manager for Arch Linux. It provides two commands: `pac` searches for, installs and upgrades packages, and `pacr` searches for and removes them. Packages from the repos, the AUR and Flatpak all appear in the same list.
 
-`pac` builds AUR packages on its own, without paru or yay, and also accepts pacman options such as `-S`, `-Syu` and `-Ss`. Because AUR packages are uploaded by users and may pose security risks, `pac` can review them with AI before installing. `pacr` can also use AI to find the files a package leaves behind in your home directory. If you don't need the AI features, you can turn them off.
+`pac` builds AUR packages on its own, without paru or yay, and also accepts pacman options such as `-S`, `-Syu` and `-Ss`. `pacr` can use AI to find the files a package leaves behind in your home directory.
+
+Because AUR packages are uploaded by users and may pose security risks, `pac` downloads them from [VAUR](https://vaur.butterfly.so) by default. VAUR is a third-party mirror that reviews packages with AI before publishing them. Packages that VAUR does not have are downloaded from the official AUR and reviewed by the AI you choose before they are installed. If you don't want to use VAUR, run `pac config aur official` to switch to the official AUR. If you don't need the AI features, you can turn them off.
 
 ## Screenshots
 

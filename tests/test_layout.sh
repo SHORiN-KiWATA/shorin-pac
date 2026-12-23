@@ -1,29 +1,25 @@
 #!/usr/bin/env bash
-# 各个流程输出的版面：每一段（>> 标题、框、说明、提问、结果）前面空一行，只空一行；结尾没有空行；全角冒号后面没有空格。
+# 各个流程输出的版面：每一段（>> 标题、框、说明、提问、结果）前面空一行，只空一行；框的标题之后、框底之前各空一行；结尾没有空行；全角冒号后面没有空格。
 # 想看每个流程的完整输出：LAYOUT_DUMP=目录 tests/test_layout.sh
 source "$(dirname "$0")/lib.sh"
 start_server
 use_stubs
 PAC="$REPO_DIR/bin/pac" PACR="$REPO_DIR/bin/pacr"
 DUMP="${LAYOUT_DUMP:-$WORK/layout}"
-mkdir -p "$DUMP" "$WORK/bin" "$WORK/vaur"
+mkdir -p "$DUMP" "$WORK/bin"
 
 # 本机装了哪些 AUR 包是假的，其余查询用真的 pacman
 cat > "$WORK/bin/pacman" <<'FAKE'
 #!/usr/bin/env bash
 case "$*" in
-    -Qm) echo "sptest-clean 0.5-1"; echo "sptest-lib 0.5-1" ;;
-    -Qmq) echo "sptest-clean"; echo "sptest-lib" ;;
+    -Qm) printf '%s 0.5-1\n' sptest-clean sptest-lib ${EXTRA_AUR:-} ;;
+    -Qmq) printf '%s\n' sptest-clean sptest-lib ${EXTRA_AUR:-} ;;
     *) exec /usr/bin/pacman "$@" ;;
 esac
 FAKE
-# 把 VAUR 的地址转到假服务器
-cat > "$WORK/vaur/curl" <<'FAKE'
-#!/usr/bin/env bash
-exec /usr/bin/curl "${@//https:\/\/vaur.butterfly.so/$SERVER_URL}"
-FAKE
-chmod +x "$WORK/bin/pacman" "$WORK/vaur/curl"
-export PATH="$WORK/bin:$PATH" SERVER_URL
+chmod +x "$WORK/bin/pacman"
+export PATH="$WORK/bin:$PATH"
+fake_sources
 
 SCENES=()
 scene() {
@@ -41,14 +37,16 @@ scene() {
     ) &
     SCENES+=("$!")
 }
-vaur() {
-    PATH="$WORK/vaur:$PATH" SHORIN_PAC_AUR_URL=https://vaur.butterfly.so \
-        GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.$SERVER_URL/.insteadOf" GIT_CONFIG_VALUE_0=https://vaur.butterfly.so/ scene "$@"
-}
+vaur() { SHORIN_PAC_AUR_URL='' scene "$@"; }
 BASH_PKG='PKG: core bash 1'
 
 vaur vaur-one -a '是否构建并安装' v -a '是否构建并安装' v -a '是否构建并安装' n -- "$PAC" -S sptest-clean
 vaur vaur-many -a '是否构建并安装' y -- "$PAC" -S sptest-app sptest-clean
+vaur vaur-unsafe -a '是否仍要安装 sptest-evil' n -- "$PAC" -S sptest-evil
+vaur vaur-mixed -a '是否仍要安装 sptest-evil' n -a '是否审查？' y -a '是否安装' y -a '是否构建并安装' n -- "$PAC" -S sptest-evil sptest-lib2 sptest-clean
+vaur vaur-dep -a '是否仍要安装 sptest-riskylib' n -- "$PAC" -S sptest-riskyapp
+EXTRA_AUR="sptest-evil sptest-new sptest-gone" vaur vaur-upgrade -a '是否全部升级？' n -- "$PAC" -Sua
+FAKE_VAUR_DOWN=1 vaur vaur-down -a '是否审查？' n -a '是否构建并安装' n -- "$PAC" -S sptest-clean
 scene ai-off -a '是否构建并安装' y -- "$PAC" -S --no-ai sptest-clean sptest-binary
 scene review-low -a '是否审查？' y -a '是否安装' y -- "$PAC" -S sptest-clean
 scene review-many -a '是否审查？' y -a '是否仍要安装' n -a '是否安装' s -a '是否安装' y -- "$PAC" -S sptest-clean sptest-binary sptest-evil sptest-badreply
@@ -74,8 +72,10 @@ for f in "$DUMP"/*; do
     name=$(basename "$f") bad=""
     [[ -n "$out" ]] || bad+="没有输出；"
     # 按 v 看完构建文件后在原来那一行重新提问，不算
-    lines=$(awk '/^(>> |╭─|是否|软件包来自 VAUR|AI 功能已关闭|已跳过：|已取消)/ && (NR == 1 || prev != "") && prev !~ /\[Y\/n\/v\] v$/ { print } { prev = $0 }' "$f")
+    lines=$(awk '/^(>> |╭─|是否|软件包来自 VAUR|以下软件包来自 VAUR|AUR 软件包默认|AI 功能已关闭|已跳过：|已取消)/ && (NR == 1 || prev != "") && prev !~ /\[Y\/n\/v\] v$/ { print } { prev = $0 }' "$f")
     [[ -z "$lines" ]] || bad+="前面没有空行：$(sort -u <<< "$lines" | paste -sd '|')；"
+    lines=$(awk '(prev ~ /^╭─/ && $0 != "│") || (/^╰─/ && prev != "│") || ($0 == "│" && prev == "│") { print } { prev = $0 }' "$f")
+    [[ -z "$lines" ]] || bad+="框里的空行不对：$(sort -u <<< "$lines" | paste -sd '|')；"
     [[ "$out" != *$'\n' ]] || bad+="结尾有空行；"
     [[ "$out" != *$'\n\n\n'* ]] || bad+="连续两个空行；"
     [[ "$out" != *"： "* ]] || bad+="全角冒号后面有空格；"

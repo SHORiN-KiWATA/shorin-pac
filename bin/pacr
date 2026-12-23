@@ -25,7 +25,7 @@ if [[ "${1:-}" == "--generate-data" ]]; then
             pkg_name = $1; pkg_ver = $2
             rname = (pkg_name in repo) ? repo[pkg_name] : "aur"
             color = (pkg_name in repo) ? cb : cp
-            printf "PKG: %s%s%s", color, rname, r
+            printf "PKG:%s %s%s%s", pkg_name, color, rname, r
             for(i=length(rname); i<16; i++) printf " "
             printf " %-35s %s\n", pkg_name, pkg_ver
         }
@@ -36,7 +36,7 @@ if [[ "${1:-}" == "--generate-data" ]]; then
             app_id = $1; origin = $2
             $1=""; $2=""; name=$0
             sub(/^[ \t]+/, "", name); sub(/[ \t]+$/, "", name)
-            printf "FLTK: %s%s%s", cc, origin, r
+            printf "FLTK:%s %s%s%s", app_id, cc, origin, r
             for(i=length(origin); i<16; i++) printf " "
             printf " %-35s %s\n", name, app_id
         }
@@ -103,6 +103,7 @@ if [[ "$IS_CHINESE_LOCALE" == true ]]; then
     MSG[REMOVING_PAC]=">> 正在卸载软件包："
     MSG[REMOVING_FPK]=">> 正在卸载 Flatpak 应用："
     MSG[HEADER_SCAN]="Tab:多选 | Enter:检测残留 | Ctrl+R:刷新 | Esc:退出"
+    MSG[SOURCE_SEP]="、"
     MSG[HEADER]="Tab:多选 | Enter:卸载 | Alt+C:卸载并清理残留 | Ctrl+R:刷新 | Esc:退出"
     MSG[CLEAN_ASK_TITLE]="残留检测"
     MSG[CLEAN_ASK_BODY]="将卸载：%s"
@@ -160,6 +161,7 @@ else
     MSG[REMOVING_PAC]=">> Removing packages: "
     MSG[REMOVING_FPK]=">> Removing Flatpak apps: "
     MSG[HEADER_SCAN]="Tab:select | Enter:detect leftovers | Ctrl+R:refresh | Esc:quit"
+    MSG[SOURCE_SEP]=", "
     MSG[HEADER]="Tab:select | Enter:remove | Alt+C:remove and clean up | Ctrl+R:refresh | Esc:quit"
     MSG[CLEAN_ASK_TITLE]="Leftover detection"
     MSG[CLEAN_ASK_BODY]="Removing: %s"
@@ -781,14 +783,17 @@ elif [[ \"\$line\" == FLTK:* ]]; then
 fi
 "
 
-COLOR_YELLOW=$'\033[33m'
-COLOR_CYAN=$'\033[36m'
-COLOR_RESET=$'\033[0m'
 FZF_HEADER="${MSG[HEADER]}"
 [[ "$SCAN_ONLY" != true ]] || FZF_HEADER="${MSG[HEADER_SCAN]}"
-FZF_HEADER+=" | ${COLOR_YELLOW}pacman${COLOR_RESET}"
+# 顶部最后写明列表里有哪些来源，颜色和列表里的一样
+FZF_HEADER+=" | "$'\033[34mPacman\033[0m'"${MSG[SOURCE_SEP]}"$'\033[35mAUR\033[0m'
 if [ "$HAS_FLATPAK" = true ]; then
-    FZF_HEADER+=" & ${COLOR_CYAN}Flatpak${COLOR_RESET}"
+    FZF_HEADER+="${MSG[SOURCE_SEP]}"$'\033[36mFlatpak\033[0m'
+fi
+# 刷新之后，选中的和光标下的还是原来的包（靠隐藏的第一栏识别）。旧版 fzf 没有 --id-nth，只能重新选
+FZF_RELOAD=(--bind "ctrl-r:reload(\"$SCRIPT_PATH\" --generate-data)")
+if [[ "$(fzf --help 2>/dev/null)" == *--id-nth* ]]; then
+    FZF_RELOAD=(--id-nth=1 --bind "ctrl-r:track-current+reload-sync(\"$SCRIPT_PATH\" --generate-data)")
 fi
 
 set +e
@@ -797,7 +802,7 @@ fzf --multi --ansi \
     --preview-window=down:55%:wrap \
     --height=95% --layout=reverse --border \
     --bind "alt-j:last,alt-k:first" \
-    --bind "ctrl-r:reload(\"$SCRIPT_PATH\" --generate-data)" \
+    "${FZF_RELOAD[@]}" \
     --bind "alt-c:execute-silent(touch \"$CLEAN_FLAG\")+accept" \
     --tiebreak=index \
     --with-nth=2.. \
@@ -850,7 +855,7 @@ if [[ "$CLEAN_MODE" != "no" ]]; then
     else
         while true; do
             echo
-            echo -e "\033[35m╭─ ${MSG[CLEAN_ASK_TITLE]}\033[0m"
+            echo -e "\033[35m╭─ ${MSG[CLEAN_ASK_TITLE]}\n│\033[0m"
             printf "\033[35m│\033[0m ${MSG[CLEAN_ASK_BODY]}\n" "$(xargs <<< "$ALL_NAMES")"
             echo -e "\033[35m│\033[0m \033[90m${MSG[CLEAN_ASK_HINT]}\033[0m"
             if [[ "$AI_LOADED" == true ]]; then
@@ -858,7 +863,7 @@ if [[ "$CLEAN_MODE" != "no" ]]; then
             else
                 echo -e "\033[35m│\033[0m \033[33m${MSG[AI_UNAVAILABLE]}\033[0m"
             fi
-            printf "\033[35m╰─\033[0m ${MSG[CLEAN_ASK_PROMPT]}"
+            printf "\033[35m│\n╰─\033[0m ${MSG[CLEAN_ASK_PROMPT]}"
             read -r answer || answer="n"
             case "${answer:-Y}" in
                 y|Y|yes|YES) DO_CLEAN=true; break ;;

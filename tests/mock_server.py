@@ -71,12 +71,21 @@ PACKAGES = [
     package("sptest-riskylib", findings=[finding("upstream_mismatch", "url='https://example.org/sptest-riskylib'")]),
     package("sptest-riskyapp", depends=["sptest-riskylib", "sptest-lib2"]),
     package("sptest-lib2"),
+    package("sptest-oldlib"),
+    package("sptest-needsnew", depends=["sptest-oldlib>=1.0"]),
     package("sptest-nodep", depends=["sptest-does-not-exist"]),
     package("sptest-cycle1", depends=["sptest-cycle2"]),
     package("sptest-cycle2", depends=["sptest-cycle1"]),
     package("yay"),  # pac config aur 用它检查一个地址能不能克隆
 ] + [package(f"sptest-slow{i}", delay=2.0) for i in range(1, 5)]
 BY_NAME = {p["name"]: p for p in PACKAGES}
+# 地址前面带 /vaur 时扮演 VAUR：下面这些它没有，None 是连记录也没有
+VAUR_MISSING = {
+    "sptest-evil": {"Status": "unsafe", "Score": 9, "Findings": ["安装时会运行远程脚本。", "第二个原因"]},
+    "sptest-riskylib": {"Status": "unsafe", "Score": 2, "Findings": []},
+    "sptest-new": {"Status": "held", "Score": 3, "Findings": []},
+    "sptest-lib2": None,
+}
 
 
 def git(repo, *args, when=None):
@@ -103,13 +112,16 @@ def build_repo(p):
     os.rename(os.path.join(work, ".git"), work + ".git")
 
 
-def info(name):
+VAUR_OLD = {"sptest-oldlib": "0.9-1"}  # VAUR 上的版本比官方 AUR 旧
+
+
+def info(name, vaur=False):
     if name.startswith("sptest-bulk"):  # 只用来凑数量的包：描述很长，几百个就远超 128 KB
         return {"Name": name, "PackageBase": name, "Version": "1-1", "Description": "x" * 900}
     p = BY_NAME.get(name)
     if not p:
         return None
-    return {"ID": 1, "Name": name, "PackageBase": name, "Version": "1.0-1", "Description": "shorin-pac test package",
+    return {"ID": 1, "Name": name, "PackageBase": name, "Version": VAUR_OLD.get(name, "1.0-1") if vaur else "1.0-1", "Description": "shorin-pac test package",
             "URL": f"https://example.org/{name}", "NumVotes": p["votes"], "Popularity": 1.0, "OutOfDate": None,
             "Maintainer": "tester", "FirstSubmitted": NOW - p["age"] * DAY, "LastModified": NOW - DAY,
             "Depends": p["depends"], "License": ["MIT"]}
@@ -134,9 +146,23 @@ class Handler(SimpleHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
+        vaur = self.path.startswith("/vaur/")
+        if vaur:
+            self.path = self.path[len("/vaur"):]
+        missing = VAUR_MISSING if vaur else {}
         url = urllib.parse.urlsplit(self.path)
+        if vaur and url.path == "/api/packages":  # 一页一个，用来检查翻页
+            page = int(urllib.parse.parse_qs(url.query)["page"][0])
+            rows = [{"Name": n, **v} for n, v in VAUR_MISSING.items() if v and v["Status"] == "unsafe"]
+            return self.send({"rows": rows[page - 1:page], "page": page, "pages": len(rows), "total": len(rows)})
+        if vaur and url.path.startswith("/api/packages/"):
+            name = urllib.parse.unquote(url.path.rsplit("/", 1)[1])
+            found = {"Status": "safe", "Score": 1, "Findings": []} if name in BY_NAME and name not in missing else missing.get(name)
+            return self.send({"Name": name, **found} if found else {"error": "Package not found"})
+        if url.path.split("/")[1].removesuffix(".git") in missing:
+            return self.send_error(404)
         if url.path == "/packages.gz":
-            return self.send(gzip.compress("".join(p["name"] + "\n" for p in PACKAGES).encode()), "application/gzip")
+            return self.send(gzip.compress("".join(p["name"] + "\n" for p in PACKAGES if p["name"] not in missing).encode()), "application/gzip")
         if url.path == "/ai/models":
             if self.headers.get("Authorization") != "Bearer sk-shorin-pac-test-key":
                 self.send_response(401)
@@ -144,19 +170,19 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send({"data": [{"id": "m"}, {"id": "m2"}, {"id": "text-embedding-3"}]})
         if url.path == "/rpc/v5/info":
             names = urllib.parse.parse_qs(url.query).get("arg[]", [])
-            results = [r for r in map(info, names) if r]
+            results = [r for r in (info(n, vaur) for n in names if n not in missing) if r]
             return self.send({"version": 5, "type": "multiinfo", "resultcount": len(results), "results": results})
         if url.path.startswith("/rpc/v5/search/"):
             results = []
             if urllib.parse.parse_qs(url.query).get("by") == ["name-desc"]:
                 term = urllib.parse.unquote(url.path.rsplit("/", 1)[1])
-                results = [info(p["name"]) for p in PACKAGES if term in p["name"] + " shorin-pac test package"]
+                results = [info(p["name"]) for p in PACKAGES if p["name"] not in missing and term in p["name"] + " shorin-pac test package"]
             return self.send({"version": 5, "type": "search", "resultcount": len(results), "results": results})
         self.path = url.path
         return super().do_GET()
 
     def do_HEAD(self):  # 换 AUR 地址之前的检查用 HEAD 看包列表在不在
-        if self.path == "/packages.gz":
+        if self.path in ("/packages.gz", "/vaur/packages.gz"):
             self.send_response(200)
             return self.end_headers()
         return super().do_HEAD()

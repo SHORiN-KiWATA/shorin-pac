@@ -11,20 +11,38 @@
 # 规划以 pkgbase 为单位（一个 pkgbase 克隆、审查、构建一次），按依赖拓扑序构建，
 # 每构建完一个就装上，后面的包构建时就能找到它。
 
-# AUR 地址：环境变量 SHORIN_PAC_AUR_URL > pac config aur 里存的 aur_url > 官方。
+# AUR 地址：环境变量 SHORIN_PAC_AUR_URL > pac config aur 里存的 aur_url > VAUR。
 # 包列表（packages.gz）、RPC（/rpc/v5）、git 克隆（/<pkgbase>.git）都从这一个地址派生，
 # 所以只接受实现了 aurweb 这三样接口的镜像。
+#
+# VAUR 只收录审查过的包，所以用它时每个包各有来源（JSON 里的 Source、AUR_BASE_SOURCE）：
+#   vaur  VAUR 有的，从 VAUR 下载，不再用 AI 审查；
+#   aur   VAUR 没有、官方 AUR 有的，从官方 AUR 下载。先问 VAUR 原因：判为不安全的要用户明确同意，
+#         其余是还没审查完的，照常用 AI 审查。
+# VAUR 连不上时，这一次全部用官方 AUR；上次取到的不安全名单仍然有效。
 AUR_OFFICIAL_URL="https://aur.archlinux.org"
+AUR_VAUR_URL="https://vaur.butterfly.so"
 aur_configured_url() {
     jq -r '.aur_url // empty' "${XDG_CONFIG_HOME:-$HOME/.config}/shorin-pac/config.json" 2>/dev/null || true
 }
 AUR_URL="${SHORIN_PAC_AUR_URL:-$(aur_configured_url)}"
-AUR_URL="${AUR_URL:-$AUR_OFFICIAL_URL}"
+AUR_URL="${AUR_URL:-$AUR_VAUR_URL}"
 AUR_URL="${AUR_URL%/}"
 
-aur_is_vaur() {
-    # VAUR 在发布前审查软件包，所以不再用 AI 审查。只认这一个地址，必须是 https
-    [[ "$AUR_URL" == "https://vaur.butterfly.so" ]]
+aur_is_vaur() { [[ "$AUR_URL" == "$AUR_VAUR_URL" ]]; }   # 只认这一个地址，必须是 https
+
+AUR_SOURCE_CHECKED=false
+AUR_FALLBACK=false   # VAUR 连不上，这一次用官方 AUR
+aur_select_source() {
+    # 访问 AUR 之前调用，每次运行只检查一次。只看服务本身是否可用，查不到某个包不算
+    [[ "$AUR_SOURCE_CHECKED" == false ]] || return 0
+    AUR_SOURCE_CHECKED=true
+    aur_is_vaur || return 0
+    if curl -gsf --connect-timeout 5 --max-time 10 "$AUR_URL/rpc/v5/info?arg[]=yay" 2>/dev/null \
+        | jq -e '.resultcount | type == "number"' >/dev/null 2>&1; then return 0; fi
+    AUR_URL="$AUR_OFFICIAL_URL"
+    AUR_FALLBACK=true
+    printf '\n%b\n' "${MSG[AUR_FALLBACK]}" >&2
 }
 AUR_ARCH="$(uname -m)"
 AUR_BUILD_ROOT="${CACHE_DIR}/build"
@@ -45,6 +63,11 @@ AUR_BASE_ORDER=()                # 构建顺序：被依赖的在前
 AUR_QUEUE=()
 declare -A AUR_BAD=()            # 装不了的 pkgbase → 1（依赖找不到、下载失败、循环依赖）
 AUR_UNRESOLVED=()                # 因此跳过的目标包名
+# 下面几项只在使用 VAUR 时有内容
+declare -A AUR_NAME_SOURCE=()    # 包名 → vaur | aur
+declare -A AUR_BASE_SOURCE=()    # pkgbase → vaur | aur
+declare -A AUR_BASE_DANGER=()    # VAUR 判为不安全的 pkgbase → 危险等级（1–10）
+declare -A AUR_BASE_FINDINGS=()  # 同上 → 原因（换行分隔）
 
 aur_gray() { printf '\033[90m%s\033[0m\n' "$*"; }
 
@@ -89,34 +112,179 @@ aur_curl() {
     curl --silent --show-error --fail --connect-timeout 10 --max-time 30 "$@"
 }
 
-aur_rpc_info() {
-    # aur_rpc_info NAME... → stdout：所有结果合成的一个 JSON 数组。
+aur_rpc_query() {
+    # aur_rpc_query URL NAME... → stdout：所有结果合成的一个 JSON 数组。
     # 各批结果从标准输入交给 jq，不放进命令行参数：单个参数最长 128 KB，两百来个包就会超。
-    local -a names=("$@") args=()
-    local out="" res name i
+    local url="$1" out="" res name i
+    local -a names=("${@:2}") args=()
     for ((i = 0; i < ${#names[@]}; i += 100)); do
         args=()
         for name in "${names[@]:i:100}"; do
             args+=(--data-urlencode "arg[]=$name")
         done
-        res=$(aur_curl --get "${args[@]}" "$AUR_URL/rpc/v5/info") || return 1
+        res=$(aur_curl --get "${args[@]}" "$url/rpc/v5/info") || return 1
         out+=$(jq -ce 'if .type == "error" then error(.error) else (.results // []) end' <<< "$res")$'\n' || return 1
     done
     jq -sc 'add // []' <<< "$out"
 }
 
+aur_rpc_info() {
+    # aur_rpc_info NAME... → stdout：JSON 数组。用 VAUR 时，它没有的再问官方 AUR，每项带上 Source；
+    # 官方 AUR 连不上时多一项 {"Name": "", "Source": "error"}，让调用方知道「查不到」不等于「不存在」
+    local res more='[]'
+    local -a rest=()
+    res=$(aur_rpc_query "$AUR_URL" "$@") || return 1
+    if ! aur_is_vaur; then
+        printf '%s\n' "$res"
+        return 0
+    fi
+    mapfile -t rest < <(jq -r '($ARGS.positional - map(.Name))[]' --args -- "$@" <<< "$res")
+    if (( ${#rest[@]} )); then
+        more=$(aur_rpc_query "$AUR_OFFICIAL_URL" "${rest[@]}" 2>/dev/null) || more='[{"Name":"","Source":"error"}]'
+    fi
+    jq -sc '(.[0] | map(.Source = "vaur")) + (.[1] | map(.Source //= "aur"))' <<< "$res"$'\n'"$more"
+}
+
 aur_rpc_provides() {
-    # aur_rpc_provides NAME → stdout：provides 里有 NAME 的 AUR 包（info 的完整字段）
-    local name="$1" res
-    local -a names=()
+    # aur_rpc_provides NAME → stdout：provides 里有 NAME 的 AUR 包（info 的完整字段）。VAUR 里有就不看官方 AUR
+    local name="$1" res url
+    local -a names=() urls=("$AUR_URL")
     aur_valid_name "$name" || { printf '[]\n'; return 0; }
-    res=$(aur_curl --get --data-urlencode "by=provides" "$AUR_URL/rpc/v5/search/$name") || return 1
-    mapfile -t names < <(jq -r 'if .type == "error" then empty else .results[].Name end' <<< "$res")
+    ! aur_is_vaur || urls+=("$AUR_OFFICIAL_URL")
+    for url in "${urls[@]}"; do
+        res=$(aur_curl --get --data-urlencode "by=provides" "$url/rpc/v5/search/$name") || return 1
+        mapfile -t names < <(jq -r 'if .type == "error" then empty else .results[].Name end' <<< "$res")
+        (( ${#names[@]} == 0 )) || break
+    done
     if (( ${#names[@]} == 0 )); then
         printf '[]\n'
         return 0
     fi
     aur_rpc_info "${names[@]}"
+}
+
+aur_vaur_status() {
+    # aur_vaur_status NAME... → stdout：VAUR 对这些包的判定 [{Name, Status, Score, Findings}]，顺序和参数一致。
+    # Status 是 unsafe 才算不安全；没有记录的记成 unknown。问不到时返回 1，不能当成没有问题
+    local name
+    local -a urls=()
+    for name in "$@"; do urls+=("$AUR_VAUR_URL/api/packages/$(jq -rn --arg n "$name" '$n | @uri')"); done
+    (( ${#urls[@]} )) || { printf '[]\n'; return 0; }
+    curl --globoff --silent --connect-timeout 10 --max-time 30 "${urls[@]}" | jq -sc '
+        def clean: gsub("\\p{Cc}+"; " ");
+        if length != ($ARGS.positional | length) then error("incomplete") else . end
+        | to_entries | map(.value as $v | {Name: $ARGS.positional[.key]} +
+            if $v.Status then {Status: $v.Status, Score: $v.Score, Findings: [$v.Findings[]? | clean]}
+            elif $v.error == "Package not found" then {Status: "unknown", Score: null, Findings: []}
+            else error("unavailable") end)
+    ' --args -- "$@" 2>/dev/null
+}
+
+aur_known_danger() {
+    # aur_known_danger NAME → stdout：上次取到的名单里的危险等级，没有就是空
+    awk -v n="$1" '$1 == n { print $2; exit }' "$(aur_unsafe_file)" 2>/dev/null || true
+}
+
+aur_note_sources() {
+    # aur_note_sources INFO_JSON：记下每个包的来源，aur_plan 克隆时用
+    local name src
+    while IFS=$'\t' read -r name src; do
+        [[ -z "$name" ]] || AUR_NAME_SOURCE[$name]="$src"
+    done < <(jq -r '.[] | select(.Name != "" and .Source) | [.Name, .Source] | @tsv' <<< "$1")
+}
+
+aur_base_url() { if [[ "${AUR_BASE_SOURCE[${1:-?}]:-}" == aur ]]; then printf '%s' "$AUR_OFFICIAL_URL"; else printf '%s' "$AUR_URL"; fi; }
+
+# --- 软件包列表 ---
+
+aur_list_file() {
+    # 各个源的包不完全一样，列表按来源分开缓存，临时用 --aururl 换源时也不会混用
+    local host="${1#*://}"
+    if [[ "$1" == "$AUR_OFFICIAL_URL" ]]; then host=""; fi
+    printf '%s' "$CACHE_DIR/aur_packages${host:+.${host//[^a-zA-Z0-9.-]/_}}.gz.txt"
+}
+
+aur_list_files() {
+    # 当前的列表用到的几份数据，每行一个文件
+    printf '%s\n' "$(aur_list_file "$AUR_URL")"
+    if aur_is_vaur; then printf '%s\n' "$(aur_list_file "$AUR_OFFICIAL_URL")" "$(aur_unsafe_file)"; fi
+}
+
+aur_cache_fresh() {
+    # aur_cache_fresh 文件 分钟：文件在这段时间内更新过。0 表示总要更新
+    [[ "$2" != 0 && -s "$1" && -z "$(find "$1" -mmin +"$2" 2>/dev/null)" ]]
+}
+aur_lists_update() {
+    # aur_lists_update 分钟：比这更旧的重新下载，几份同时进行
+    aur_list_update "$AUR_URL" "$1" &
+    if aur_is_vaur; then
+        aur_list_update "$AUR_OFFICIAL_URL" "$1" &
+        aur_unsafe_update "$1" &
+    fi
+    wait
+}
+
+aur_list_update() {
+    # aur_list_update URL 分钟：先下载到临时文件，失败时保留旧的。加锁，同时打开几个 pac 也只下载一次
+    local file
+    file=$(aur_list_file "$1")
+    ! aur_cache_fresh "$file" "$2" || return 0
+    (
+        flock 9
+        ! aur_cache_fresh "$file" "$2" || exit 0
+        if curl -sLf --connect-timeout 5 --max-time 120 "$1/packages.gz" | zcat 2>/dev/null | sed '/^#/d' > "$file.tmp" && [[ -s "$file.tmp" ]]; then
+            mv -- "$file.tmp" "$file"
+        else
+            rm -f -- "$file.tmp"
+        fi
+    ) 9> "$file.lock"
+}
+
+aur_unsafe_file() { printf '%s' "$CACHE_DIR/aur_unsafe.txt"; }
+
+aur_unsafe_update() {
+    # aur_unsafe_update 分钟：VAUR 判为不安全的全部软件包，每行 "包名 危险等级"。接口一页 50 个；数目对不上就不用
+    local file url="$AUR_VAUR_URL/api/packages?status=unsafe&page="
+    file=$(aur_unsafe_file)
+    ! aur_cache_fresh "$file" "$1" || return 0
+    (
+        flock 9
+        ! aur_cache_fresh "$file" "$1" || exit 0
+        dir="$file.d"
+        rm -rf -- "$dir"
+        mkdir -p "$dir" && curl -sf --connect-timeout 5 --max-time 30 "${url}1" -o "$dir/1" || exit 0
+        read -r pages total < <(jq -r '"\(.pages) \(.total)"' "$dir/1" 2>/dev/null) || exit 0
+        [[ "$pages" =~ ^[0-9]{1,3}$ && "$total" =~ ^[0-9]+$ ]] || exit 0
+        if (( pages > 1 )); then
+            curl -sf --connect-timeout 5 --max-time 30 --parallel --parallel-max 6 "${url}[2-$pages]" -o "$dir/#1" || true
+        fi
+        if jq -r '.rows[] | "\(.Name) \(.Score)"' "$dir"/* 2>/dev/null | sort -u > "$file.tmp" && (( $(wc -l < "$file.tmp") == total )); then
+            mv -- "$file.tmp" "$file"
+        fi
+        rm -rf -- "$dir" "$file.tmp"
+    ) 9> "$file.lock"
+}
+
+aur_list() {
+    # aur_list → stdout：每行 "来源 包名 标记"，只读缓存。标记只在使用 VAUR 时有：危险等级，或者 ?（还没审查完）
+    local own other unsafe
+    own=$(aur_list_file "$AUR_URL")
+    other=$(aur_list_file "$AUR_OFFICIAL_URL")
+    unsafe=$(aur_unsafe_file)
+    if aur_is_vaur && [[ -s "$own" ]]; then
+        awk '!/^#/ && NF { print "vaur", $1 }' "$own"
+        [[ -s "$other" ]] || return 0
+        [[ -s "$unsafe" ]] || unsafe=/dev/null   # 没有名单就不标记，免得把不安全的说成没审查
+        awk -v tag="$([[ "$unsafe" == /dev/null ]] || echo '?')" '
+            FILENAME == ARGV[1] { danger[$1] = $2; next }
+            FILENAME == ARGV[2] { have[$1] = 1; next }
+            !/^#/ && NF && !($1 in have) { print "aur", $1, ($1 in danger) ? danger[$1] : tag }
+        ' "$unsafe" "$own" "$other"
+        return 0
+    fi
+    # 从来没有连上过 VAUR，或者用的是别的地址：只有一份列表
+    if aur_is_vaur; then own="$other"; fi
+    [[ ! -s "$own" ]] || awk '!/^#/ && NF { print "aur", $1 }' "$own"
 }
 
 # --- 依赖串与版本 ---
@@ -210,18 +378,38 @@ aur_reset_plan() {
     AUR_BASE_VERSION=() AUR_BASE_REPO_DEPS=() AUR_DECISION=()
     AUR_BASE_LIST=() AUR_BASE_ORDER=() AUR_QUEUE=()
     AUR_BAD=() AUR_UNRESOLVED=()
+    AUR_NAME_SOURCE=() AUR_BASE_SOURCE=() AUR_BASE_DANGER=() AUR_BASE_FINDINGS=()
 }
 
 aur_clone() {
     # 每次都重新完整克隆：审查要看完整的 Git 历史，目录里也不能有上次构建留下的文件
-    local base="$1" dir="${AUR_BUILD_ROOT}/$1"
+    local base="$1" dir="${AUR_BUILD_ROOT}/$1" url
     aur_valid_name "$base" || return 1
+    url="$(aur_base_url "$base")/$base.git"
     rm -rf -- "$dir"
     mkdir -p -- "$AUR_BUILD_ROOT"
-    aur_gray "   \$ git clone $AUR_URL/$base.git"
-    GIT_TERMINAL_PROMPT=0 git clone --quiet -- "$AUR_URL/$base.git" "$dir" >&2 || return 1
+    aur_gray "   \$ git clone $url"
+    GIT_TERMINAL_PROMPT=0 git clone --quiet -- "$url" "$dir" >&2 || return 1
     [[ -f "$dir/.SRCINFO" && -f "$dir/PKGBUILD" ]] || return 1
     AUR_BASE_DIR[$base]="$dir"
+}
+
+aur_note_danger() {
+    # aur_note_danger NAME PKGBASE：VAUR 没有这个包，问它是不是判为不安全。问不到时返回 1
+    local st
+    if [[ "$AUR_FALLBACK" == true ]]; then
+        st=$(aur_known_danger "$1")
+        [[ -z "$st" ]] || AUR_BASE_DANGER[$2]="$st"
+        return 0
+    fi
+    if ! st=$(aur_vaur_status "$1"); then
+        printf "${MSG[AUR_ERR_STATUS]}\n" "$1" >&2
+        return 1
+    fi
+    [[ "$(jq -r '.[0].Status' <<< "$st")" == unsafe ]] || return 0
+    AUR_BASE_DANGER[$2]=$(jq -r '.[0].Score // "?"' <<< "$st")
+    # shellcheck disable=SC2034  # bin/pac 提问时列出
+    AUR_BASE_FINDINGS[$2]=$(jq -r '.[0].Findings[]' <<< "$st")
 }
 
 aur_plan() {
@@ -229,6 +417,8 @@ aur_plan() {
     local name="$1" base="$2" reqby="$3" srcinfo epoch
     [[ -z "${AUR_PKG_BASE[$name]:-}" ]] || return 0
     if [[ -z "${AUR_BASE_DIR[$base]:-}" ]]; then
+        AUR_BASE_SOURCE[$base]="${AUR_NAME_SOURCE[$name]:-}"
+        if [[ "${AUR_BASE_SOURCE[$base]}" == aur || "$AUR_FALLBACK" == true ]]; then aur_note_danger "$name" "$base" || return 1; fi
         if ! aur_clone "$base"; then
             printf "${MSG[AUR_ERR_CLONE]}\n" "$base" >&2
             return 1
@@ -273,10 +463,22 @@ aur_add_edge() {
     AUR_BASE_EDGES[$from]+="${AUR_BASE_EDGES[$from]:+ }$to"
 }
 
+aur_filter_candidates() {
+    # aur_filter_candidates DEP INFO_JSON：能满足 DEP 的，按票数从高到低写进调用方的 ok
+    local name ver base votes provides
+    while IFS=$'\t' read -r name ver base votes provides; do
+        [[ -n "$name" ]] || continue
+        if aur_satisfies "$1" "$name" "$ver" "${provides//$'\x1f'/$'\n'}"; then
+            ok+=("$name"$'\t'"$ver"$'\t'"$base"$'\t'"$votes")
+        fi
+    done < <(jq -r 'sort_by(-.NumVotes) | .[] |
+        [.Name, .Version, .PackageBase, (.NumVotes | tostring), ((.Provides // []) | join("\u001f"))] | @tsv' <<< "$2")
+}
+
 aur_pick_provider() {
     # aur_pick_provider DEP REQUIRED_BY INFO_JSON → AUR_PICK_NAME AUR_PICK_BASE
     # 先找同名的包，没有再找 provides 它的；版本对不上的不算。多个候选时让用户选。
-    local dep="$1" reqby="$2" info="$3" dn cands="" name ver base votes provides answer
+    local dep="$1" reqby="$2" info="$3" dn cands="" name ver base votes provides answer from=""
     local -a ok=()
     aur_dep_split "$dep"
     dn="$DEP_NAME"
@@ -293,13 +495,17 @@ aur_pick_provider() {
         printf "${MSG[AUR_ERR_RPC]}\n" "$AUR_URL" >&2
         return 1
     fi
-    while IFS=$'\t' read -r name ver base votes provides; do
-        [[ -n "$name" ]] || continue
-        if aur_satisfies "$dep" "$name" "$ver" "${provides//$'\x1f'/$'\n'}"; then
-            ok+=("$name"$'\t'"$ver"$'\t'"$base"$'\t'"$votes")
-        fi
-    done < <(jq -r 'sort_by(-.NumVotes) | .[] |
-        [.Name, .Version, .PackageBase, (.NumVotes | tostring), ((.Provides // []) | join("\u001f"))] | @tsv' <<< "$cands")
+    aur_note_sources "$cands"
+    aur_filter_candidates "$dep" "$cands"
+    if (( ${#ok[@]} == 0 )) && aur_is_vaur; then
+        # VAUR 的更新比较晚，它的版本可能还不够新：官方 AUR 有够新的就用官方的，和其他没审查过的包一样处理
+        cands=$(AUR_URL="$AUR_OFFICIAL_URL"; { aur_rpc_query "$AUR_URL" "$dn" && aur_rpc_provides "$dn"; } 2>/dev/null \
+            | jq -sc 'add // [] | unique_by(.Name)') || cands='[]'
+        aur_filter_candidates "$dep" "$cands"
+        # 同名的包优先，不用选
+        for name in "${ok[@]}"; do [[ "${name%%$'\t'*}" != "$dn" ]] || { ok=("$name"); break; }; done
+        from=aur
+    fi
 
     if (( ${#ok[@]} == 0 )); then
         printf "${MSG[AUR_ERR_DEP_NOT_FOUND]}\n" "$dep" "$reqby" >&2
@@ -319,6 +525,7 @@ aur_pick_provider() {
         [[ "$answer" =~ ^[0-9]+$ ]] && (( answer >= 1 && answer <= ${#ok[@]} )) || answer=1
     fi
     IFS=$'\t' read -r AUR_PICK_NAME ver AUR_PICK_BASE votes <<< "${ok[answer - 1]}"
+    [[ -z "$from" ]] || AUR_NAME_SOURCE[$AUR_PICK_NAME]="$from"
 }
 
 aur_expand() {
@@ -353,6 +560,7 @@ aur_expand() {
         printf "${MSG[AUR_ERR_RPC]}\n" "$AUR_URL" >&2
         return 1
     fi
+    aur_note_sources "$info"
     for dep in "${need[@]}"; do
         # 同一批里前面的依赖可能已经把它带进来了
         if sat=$(aur_planned_satisfier "$dep"); then
@@ -426,12 +634,14 @@ aur_prune_plan() {
     AUR_BASE_LIST=("${keep[@]}")
 }
 
-aur_source_name() { if aur_is_vaur; then printf VAUR; else printf AUR; fi; }
-
 aur_not_found() {
-    # 用镜像时补一句：查不到不等于不存在，VAUR 会移除它判为不安全的包
+    # aur_not_found NAME INFO_JSON：查不到不等于不存在，能说明原因时补一句
     printf "${MSG[AUR_ERR_NOT_FOUND]}\n" "$1" >&2
-    [[ "$AUR_URL" == "$AUR_OFFICIAL_URL" ]] || printf "\033[33m${MSG[AUR_NOT_ON_MIRROR]}\033[0m\n" "$AUR_URL" >&2
+    if jq -e 'any(.[]; .Source == "error")' <<< "$2" >/dev/null 2>&1; then
+        printf "\033[33m${MSG[AUR_OFFICIAL_DOWN]}\033[0m\n" >&2
+    elif ! aur_is_vaur && [[ "$AUR_URL" != "$AUR_OFFICIAL_URL" ]]; then
+        printf "\033[33m${MSG[AUR_NOT_ON_MIRROR]}\033[0m\n" "$AUR_URL" >&2
+    fi
 }
 
 aur_resolve() {
@@ -445,10 +655,11 @@ aur_resolve() {
         printf "${MSG[AUR_ERR_RPC]}\n" "$AUR_URL" >&2
         return 1
     fi
+    aur_note_sources "$info"
     for name in "$@"; do
         base=$(jq -r --arg n "$name" 'first(.[] | select(.Name == $n) | .PackageBase) // empty' <<< "$info")
         if [[ -z "$base" ]]; then
-            aur_not_found "$name"
+            aur_not_found "$name" "$info"
             continue
         fi
         AUR_IS_TARGET[$name]=1
@@ -489,6 +700,16 @@ aur_base_label() {
     done
     n="${AUR_BASE_NAMES[$1]%% *}"
     printf '%s' "$n"
+}
+
+aur_source_tag() {
+    # aur_source_tag 来源 危险等级：VAUR 没有的包后面的标记，前面带两个空格
+    if [[ -n "$2" ]]; then
+        # shellcheck disable=SC2059
+        printf "  \033[31m${MSG[TAG_DANGER]}\033[0m" "$2"
+    elif [[ "$1" == aur ]]; then
+        printf '  \033[33m%s\033[0m' "${MSG[TAG_UNREVIEWED]}"
+    fi
 }
 
 aur_print_plan() {
@@ -550,8 +771,9 @@ aur_print_plan() {
         # 包名加粗；拆分包的 [pkgbase] 灰显；版本号绿色并按列对齐
         local shown_names="${AUR_BASE_NAMES[$base]// /, }" tail=""
         [[ "$shown_names" == "$base" ]] || tail=" [$base]"
-        printf "   \033[90m%s\033[0m\033[1m%s\033[0m\033[90m%s\033[0m%*s  \033[32m%s\033[0m\n" \
-            "$prefix" "$shown_names" "$tail" $(( width - depth * 3 - ${#label} )) "" "${AUR_BASE_VERSION[$base]}"
+        printf "   \033[90m%s\033[0m\033[1m%s\033[0m\033[90m%s\033[0m%*s  \033[32m%s\033[0m%s\n" \
+            "$prefix" "$shown_names" "$tail" $(( width - depth * 3 - ${#label} )) "" "${AUR_BASE_VERSION[$base]}" \
+            "$(aur_source_tag "${AUR_BASE_SOURCE[$base]:-}" "${AUR_BASE_DANGER[$base]:-}")"
     done
 
     for b in "${AUR_BASE_ORDER[@]}"; do
@@ -795,11 +1017,12 @@ aur_build_all() {
 # --- 升级 ---
 
 aur_outdated() {
-    # stdout：每行 "包名 本机版本 AUR版本"，只列 AUR 上有新版本的外来包；IgnorePkg 里的跳过。
-    # AUR 上查不到的只有 "包名 本机版本" 两项；-debug 是构建时附带的，AUR 上本来就没有，不列
-    local info name local_ver remote pat skip
-    local -a names=() ignore=()
-    local -A have=()
+    # stdout：每行 "包名 本机版本 AUR版本 情况"，只列要告诉用户的外来包；IgnorePkg 里的跳过。情况：
+    #   ok 有新版本；unreviewed 有新版本，但 VAUR 还没审查完；
+    #   unsafe:N VAUR 判为不安全，不升级；unchecked VAUR 没有，官方 AUR 又连不上；missing AUR 上查不到（-debug 是构建时附带的，本来就没有，不列）
+    local info status name local_ver remote source pat down=false
+    local -a names=() ignore=() ask=()
+    local -A have=() danger=()
     while read -r name local_ver; do
         [[ -n "$name" ]] || continue
         have[$name]="$local_ver"
@@ -808,21 +1031,42 @@ aur_outdated() {
     (( ${#names[@]} )) || return 0
     mapfile -t ignore < <(pacman-conf IgnorePkg 2>/dev/null || true)
     ignore+=("${AUR_IGNORE[@]:-}")   # 命令行上的 --ignore
-    info=$(aur_rpc_info "${names[@]}") || return 1
-    while IFS=$'\t' read -r name remote; do
-        [[ -n "${have[$name]:-}" ]] || continue
-        skip=false
+    for name in "${!have[@]}"; do
         for pat in "${ignore[@]}"; do
             # shellcheck disable=SC2053
-            [[ -n "$pat" && "$name" == $pat ]] && skip=true
+            if [[ -n "$pat" && "$name" == $pat ]]; then unset "have[$name]"; break; fi
         done
-        [[ "$skip" == false ]] || continue
-        if [[ -z "$remote" ]]; then
-            [[ "$name" == *-debug ]] || printf '%s %s\n' "$name" "${have[$name]}"
-        elif (( $(vercmp "$remote" "${have[$name]}") > 0 )); then
-            printf '%s %s %s\n' "$name" "${have[$name]}" "$remote"
+    done
+    info=$(aur_rpc_info "${names[@]}") || return 1
+    ! jq -e 'any(.[]; .Source == "error")' <<< "$info" >/dev/null || down=true
+    # VAUR 没有、官方 AUR 有的，先问清楚是不是不安全
+    while IFS= read -r name; do [[ -z "${have[$name]:-}" ]] || ask+=("$name"); done \
+        < <(jq -r '.[] | select(.Source == "aur") | .Name' <<< "$info")
+    if (( ${#ask[@]} )); then
+        if status=$(aur_vaur_status "${ask[@]}"); then
+            while read -r name remote; do danger[$name]="$remote"; done \
+                < <(jq -r '.[] | select(.Status == "unsafe") | "\(.Name) \(.Score // "?")"' <<< "$status")
+        else
+            printf "${MSG[AUR_ERR_STATUS]}\n" "${ask[*]}" >&2
+            for name in "${ask[@]}"; do unset "have[$name]"; done
         fi
-    done < <(jq -r '(.[] | [.Name, .Version]), (($ARGS.positional - map(.Name))[] | [., ""]) | @tsv' --args -- "${names[@]}" <<< "$info")
+    fi
+    if [[ "$AUR_FALLBACK" == true && -s "$(aur_unsafe_file)" ]]; then
+        while read -r name remote; do danger[$name]="$remote"; done < "$(aur_unsafe_file)"
+    fi
+    while IFS=$'\t' read -r name remote source; do
+        [[ -n "${have[$name]:-}" ]] || continue
+        if [[ "$remote" == - ]]; then
+            [[ "$name" != *-debug ]] || continue
+            if [[ "$down" == true ]]; then source=unchecked; else source=missing; fi
+            printf '%s %s - %s\n' "$name" "${have[$name]}" "$source"
+        elif [[ -n "${danger[$name]:-}" ]]; then
+            printf '%s %s %s unsafe:%s\n' "$name" "${have[$name]}" "$remote" "${danger[$name]}"
+        elif (( $(vercmp "$remote" "${have[$name]}") > 0 )); then
+            if [[ "$source" == aur ]]; then source=unreviewed; else source=ok; fi
+            printf '%s %s %s %s\n' "$name" "${have[$name]}" "$remote" "$source"
+        fi
+    done < <(jq -r '(.[] | select(.Name != "") | [.Name, .Version, .Source // "-"]), (($ARGS.positional - map(.Name))[] | [., "-", "-"]) | @tsv' --args -- "${names[@]}" <<< "$info")
 }
 
 # --- pac -S / -Ss / -Sc 用到的查询和清理 ---
@@ -834,11 +1078,13 @@ aur_in_repos() {
 
 aur_search() {
     # aur_search QUIET TERM...：搜 AUR 的包名和描述，多个词要同时满足，按票数从高到低。没有结果返回 1
-    local quiet="$1" term longest="" res err installed c_repo="" c_name="" c_ver="" c_tag="" c_off=""
+    local quiet="$1" term longest="" path res more='{"results":[]}' unsafe err installed
+    local c_repo="" c_name="" c_ver="" c_tag="" c_red="" c_yellow="" c_off=""
     shift
     # RPC 一次只能搜一个词：用最长的去搜，其余的在本地筛
     for term in "$@"; do (( ${#term} > ${#longest} )) && longest="$term"; done
-    if ! res=$(aur_curl --get --data-urlencode "by=name-desc" "$AUR_URL/rpc/v5/search/$(jq -rn --arg t "$longest" '$t | @uri')"); then
+    path="/rpc/v5/search/$(jq -rn --arg t "$longest" '$t | @uri')"
+    if ! res=$(aur_curl --get --data-urlencode "by=name-desc" "$AUR_URL$path"); then
         printf "${MSG[AUR_ERR_RPC]}\n" "$AUR_URL" >&2
         return 1
     fi
@@ -847,30 +1093,45 @@ aur_search() {
         printf "${MSG[AUR_SEARCH_FAIL]}\n" "$err" >&2
         return 1
     fi
+    unsafe=$(aur_unsafe_file)
+    if aur_is_vaur; then
+        # 官方 AUR 搜到的只用来补上 VAUR 没有的，连不上就算了
+        more=$(aur_curl --get --data-urlencode "by=name-desc" "$AUR_OFFICIAL_URL$path" 2>/dev/null) || more='{"results":[]}'
+        aur_unsafe_update 60
+    fi
+    if [[ ! -s "$unsafe" ]] || ! { aur_is_vaur || [[ "$AUR_FALLBACK" == true ]]; }; then unsafe=/dev/null; fi
     if [[ -t 1 ]]; then
         c_repo=$'\033[1;35m' c_name=$'\033[0;1m' c_ver=$'\033[1;32m' c_tag=$'\033[1;36m' c_off=$'\033[0m'
+        c_red=$'\033[31m' c_yellow=$'\033[33m'
     fi
     installed=$(pacman -Q)
-    jq -r --arg quiet "$quiet" --rawfile inst <(printf '%s' "$installed") --arg label "${MSG[INSTALLED]}" --arg votes "${MSG[AUR_VOTES]}" \
+    jq -sr --arg quiet "$quiet" --argjson vaur "$(aur_is_vaur && echo true || echo false)" --rawfile unsafe "$unsafe" \
+        --arg danger "${MSG[TAG_DANGER]}" --arg unreviewed "${MSG[TAG_UNREVIEWED]}" --arg c1 "$c_red" --arg c3 "$c_yellow" --rawfile inst <(printf '%s' "$installed") --arg label "${MSG[INSTALLED]}" --arg votes "${MSG[AUR_VOTES]}" \
         --arg cr "$c_repo" --arg cn "$c_name" --arg cv "$c_ver" --arg ct "$c_tag" --arg c0 "$c_off" '
         def clean: gsub("\\p{Cc}+"; " ");
         ($inst | split("\n") | map(split(" ") | {(.[0]): .[1]}) | add // {}) as $have
         | ($ARGS.positional | map(ascii_downcase)) as $terms
-        | [ .results[] | ((.Name + " " + (.Description // "")) | ascii_downcase) as $text
+        | ($unsafe | split("\n") | map(split(" ") | select(length == 2) | {(.[0]): .[1]}) | add // {}) as $bad
+        | (.[0].results | map(.Source = if $vaur then "vaur" else "aur" end)) as $own
+        | ($own | map({(.Name): true}) | add // {}) as $seen
+        | [ ($own + (.[1].results | map(select($seen[.Name] | not) | .Source = "aur")))[] | ((.Name + " " + (.Description // "")) | ascii_downcase) as $text
             | select(all($terms[]; . as $t | $text | contains($t))) ]
         | if length == 0 then halt_error(1) else sort_by(-.NumVotes)[] end
         | if $quiet == "true" then .Name else
-            "\($cr)aur/\($cn)\(.Name | clean) \($cv)\(.Version | clean)\($c0) (\($votes) \(.NumVotes))"
+            "\($cr)\(.Source)/\($cn)\(.Name | clean) \($cv)\(.Version | clean)\($c0) (\($votes) \(.NumVotes))"
             + (if $have[.Name] then " \($ct)\($label)\($c0)" else "" end)
+            + (if .Source == "vaur" then ""
+               elif $bad[.Name] then " \($c1)\($bad[.Name] as $n | $danger | sub("%s"; $n))\($c0)"
+               elif $vaur and $unsafe != "" then " \($c3)\($unreviewed)\($c0)" else "" end)
             + "\n    \((.Description // "") | clean)" end
-    ' --args -- "$@" <<< "$res" 2>/dev/null
+    ' --args -- "$@" <<< "$res"$'\n'"$more" 2>/dev/null
 }
 
 aur_clean_cache() {
     # aur_clean_cache ALL：问过以后清掉构建目录；ALL=true（-Scc）时连同下载的源码和包列表
     local all="$1" answer="" size p
     local -a paths=("$AUR_BUILD_ROOT") found=()
-    [[ "$all" != true ]] || paths+=("$AUR_SRC_ROOT" "$CACHE_DIR"/aur_packages*.gz.txt)
+    [[ "$all" != true ]] || paths+=("$AUR_SRC_ROOT" "$CACHE_DIR"/aur_packages*.gz.txt* "$(aur_unsafe_file)"* "$CACHE_DIR"/list.*)
     for p in "${paths[@]}"; do [[ -e "$p" ]] && found+=("$p"); done
     if (( ${#found[@]} == 0 )); then
         echo "${MSG[AUR_CLEAN_EMPTY]}"
@@ -892,21 +1153,49 @@ aur_clean_cache() {
 # --- fzf 预览 ---
 
 aur_preview() {
-    # aur_preview PKG CACHE_DIR：fzf 预览里显示 AUR 包信息，同一次 pac 里查过的直接用缓存
-    local pkg="$1" cache="$2/aur-info-$1.json" info
+    # aur_preview PKG CACHE_DIR COLOR：fzf 预览和 -Si 里显示 AUR 包信息，同一次 pac 里查过的直接用缓存。
+    # VAUR 没有的包，最上面先显示 VAUR 的判定。官方 AUR 连不上、说不准有没有这个包时返回 1
+    local pkg="$1" cache="$2/aur-info-$1.json" info status known red="" yellow="" off=""
     aur_valid_name "$pkg" || return 0
     if [[ ! -s "$cache" ]]; then
-        info=$(aur_rpc_info "$pkg") || { printf "${MSG[AUR_ERR_RPC]}\n" "$AUR_URL"; return 0; }
+        if ! info=$(aur_rpc_info "$pkg" 2>/dev/null); then
+            # 和安装时一样，VAUR 连不上就看官方 AUR 的
+            if aur_is_vaur; then AUR_URL="$AUR_OFFICIAL_URL" AUR_FALLBACK=true; fi
+            info=$(aur_rpc_info "$pkg") || { printf "${MSG[AUR_ERR_RPC]}\n" "$AUR_URL"; return 0; }
+        fi
+        if jq -e 'any(.[]; .Source == "error")' <<< "$info" >/dev/null; then
+            printf "\033[33m${MSG[AUR_OFFICIAL_DOWN]}\033[0m\n"
+            return 1
+        fi
+        if [[ "$AUR_FALLBACK" == true ]] || jq -e 'any(.[]; .Source == "aur")' <<< "$info" >/dev/null; then
+            if [[ "$AUR_FALLBACK" == true ]] || ! status=$(aur_vaur_status "$pkg"); then
+                # 问不到时看上次取到的名单；结果不完整，不存，下次再问
+                known=$(aur_known_danger "$pkg")
+                status=$(jq -nc --arg n "$known" '[if $n == "" then {Status: "error"} else {Status: "unsafe", Score: $n} end]')
+                cache=/dev/null
+            fi
+            info=$(jq -c --argjson st "$status" 'map(.Verdict = $st[0])' <<< "$info")
+        fi
         { printf '%s' "$info" > "$cache"; } 2>/dev/null || true
     else
         info=$(< "$cache")
     fi
-    jq -r --arg pkg "$pkg" --arg aur "$AUR_URL" --argjson L "${MSG[AUR_PREVIEW_LABELS]}" '
+    [[ "${3:-false}" != true ]] || red=$'\033[31m' yellow=$'\033[33m' off=$'\033[0m'
+    jq -r --arg pkg "$pkg" --arg c1 "$red" --arg c3 "$yellow" --arg c0 "$off" \
+        --arg unsafe "${MSG[VAUR_UNSAFE]}" --arg pending "${MSG[VAUR_PENDING]}" --arg nostatus "${MSG[VAUR_NO_STATUS]}" '
+        first(.[] | select(.Name == $pkg) | .Verdict // empty)
+        | (.Score // "?" | tostring) as $n
+        | if .Status == "unsafe" then "\($c1)\($unsafe | sub("%s"; $n))\($c0)", (.Findings[]? | "\($c1)- \(.)\($c0)"), ""
+          elif .Status == "error" then "\($c3)\($nostatus)\($c0)", ""
+          else "\($c3)\($pending)\($c0)", "" end
+    ' <<< "$info"
+    jq -r --arg pkg "$pkg" --arg vaur "$AUR_URL" --arg aur "$AUR_OFFICIAL_URL" --argjson L "${MSG[AUR_PREVIEW_LABELS]}" '
         def j: if . == null or . == [] then "-" elif type == "array" then join("  ") else tostring end;
         def d: if . == null then "-" else todate end;
         first(.[] | select(.Name == $pkg)) // empty
-        | [ [$L.repo, "aur"], [$L.name, .Name], [$L.base, .PackageBase], [$L.version, .Version],
-            [$L.desc, .Description], [$L.url, .URL], [$L.aur_url, "\($aur)/packages/\(.Name)"],
+        | (if .Source == "aur" then $aur else $vaur end) as $site
+        | [ [$L.repo, .Source // "aur"], [$L.name, .Name], [$L.base, .PackageBase], [$L.version, .Version],
+            [$L.desc, .Description], [$L.url, .URL], [$L.aur_url, "\($site)/packages/\(.Name)"],
             [$L.license, (.License | j)], [$L.provides, (.Provides | j)], [$L.depends, (.Depends | j)],
             [$L.makedepends, (.MakeDepends | j)], [$L.optdepends, (.OptDepends | j)],
             [$L.conflicts, (.Conflicts | j)], [$L.maintainer, (.Maintainer // $L.orphan)],

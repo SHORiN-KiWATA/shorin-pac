@@ -26,8 +26,9 @@ start_server() {
     python3 "$TESTS_DIR/mock_server.py" "$WORK/server" 2>"$WORK/server.err" &
     SERVER_PID=$!
     local i
-    for (( i = 0; i < 150; i++ )); do
-        [[ -s "$WORK/server/port" ]] && break
+    # 机器忙的时候 python 启动很慢，最多等一分钟；它自己退出了就不再等
+    for (( i = 0; i < 600; i++ )); do
+        [[ ! -s "$WORK/server/port" ]] && kill -0 "$SERVER_PID" 2>/dev/null || break
         sleep 0.1
     done
     [[ -s "$WORK/server/port" ]] || { echo "假服务器没有启动"; cat "$WORK/server.err"; exit 1; }
@@ -40,6 +41,25 @@ start_server() {
 }
 
 use_stubs() { export PATH="$TESTS_DIR/stubs:$PATH" STUB_LOG="$WORK/stub.log"; : > "$STUB_LOG"; }
+
+fake_sources() {
+    # 把 VAUR 和官方 AUR 的地址转到假服务器；FAKE_VAUR_DOWN=1 时 VAUR 连不上，
+    # FAKE_OFFICIAL_DOWN=1 时官方 AUR 连不上，FAKE_STATUS_DOWN=1 时问不到 VAUR 的判定
+    mkdir -p "$WORK/sources"
+    cat > "$WORK/sources/curl" <<'FAKE'
+#!/usr/bin/env bash
+[[ -z "${FAKE_CURL_LOG:-}" ]] || printf '%s\n' "$*" >> "$FAKE_CURL_LOG"
+if [[ -n "${FAKE_VAUR_DOWN:-}" && "$*" == *vaur.butterfly.so* ]]; then exit 7; fi
+if [[ -n "${FAKE_OFFICIAL_DOWN:-}" && "$*" == *aur.archlinux.org* ]]; then exit 7; fi
+if [[ -n "${FAKE_STATUS_DOWN:-}" && "$*" == */api/packages* ]]; then exit 22; fi
+args=("${@//https:\/\/vaur.butterfly.so/$SERVER_URL/vaur}")
+exec /usr/bin/curl "${args[@]//https:\/\/aur.archlinux.org/$SERVER_URL}"
+FAKE
+    chmod +x "$WORK/sources/curl"
+    export SERVER_URL PATH="$WORK/sources:$PATH" GIT_CONFIG_COUNT=2
+    export GIT_CONFIG_KEY_0="url.$SERVER_URL/vaur/.insteadOf" GIT_CONFIG_VALUE_0=https://vaur.butterfly.so/
+    export GIT_CONFIG_KEY_1="url.$SERVER_URL/.insteadOf" GIT_CONFIG_VALUE_1=https://aur.archlinux.org/
+}
 
 select_aur() {
     # select_aur 包名...：假 fzf 返回这些 AUR 包

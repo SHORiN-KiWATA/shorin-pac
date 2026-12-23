@@ -57,7 +57,7 @@ is "pac -u 之后是新版本" "$(pacman -Q sptest-binary 2> /dev/null)" "sptest
 is "pac -S 同时装官方源和 AUR 的包" "$(installed tree sptest-clean sptest-evil)" "tree sptest-clean"
 [[ "$(installed sptest-clean)" ]] || bad "pac -S 的过程" "$(cat "$WORK/cli.log")"
 out=$("$REPO_DIR/bin/pac" -Syu --noconfirm 2>&1 < /dev/null); is "pac -Syu" "$?" 0
-has "pac -Syu 也检查 AUR" "$out" "AUR 软件包均为最新版本"
+has "pac -Syu 也检查 AUR" "$out" "没有可升级的 AUR 软件包"
 
 FAKE_FZF='PKG: aur sptest-app 1.0-1' run "$REPO_DIR/bin/pacr" --no-clean > "$WORK/pacr.log"
 is "pacr 卸载时连同不再需要的依赖" "$(installed sptest-app sptest-lib)" ""

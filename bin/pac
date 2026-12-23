@@ -22,32 +22,52 @@ export LC_ALL=C
 
 # --- 0. 内部生成器拦截 (由 fzf reload 或后台进程触发) ---
 if [[ "${1:-}" == "--generate-list" ]]; then
-    FORCE_REFRESH="$2"
-    INSTALLED_LIST="$3"
-    AUR_CACHE="$4"
-    MSG_INSTALLED="$5"
-    AUR_URL="${6:-https://aur.archlinux.org}"
-    AUR_ONLY="${7:-false}"
-    CACHE_TIME=3600
+    # 做好的列表会存下来，下次打开先显示它，后台更新好了再换成新的。模式：
+    #   auto     打开 pac 时用：有存下来的就显示它，并在后台开始更新；没有才现做
+    #   refresh  --refresh，全部重新获取
+    #   update   更新存下来的列表，不显示。AUR 数据一小时下载一次
+    #   watch    fzf 读完列表后在后台运行：等更新做完，和正在显示的不一样就让 fzf 换掉
+    #   reload   Ctrl+R，和 watch 一样，只是全部重新获取
+    #   swap     换之前的最后一步，见下面
+    #   saved    输出存下来的列表
+    LIST_MODE="$2"
+    CACHE_DIR="$3"
+    MSG_INSTALLED="$4"
+    export SHORIN_PAC_AUR_URL="$5"
+    AUR_ONLY="$6"
+    AUR_LIB="$7"
+    MSG_DANGER="$8"
+    MSG_UNREVIEWED="$9"
+    LIST_ARGS=("${@:3}")
 
     # FILENAME == ARGV[1] 而不是 FNR==NR：已安装列表为空时不会把数据行误读成已安装状态
     AWK_CMD='
         FILENAME == ARGV[1] { installed[$1]=1; next }
         {
             status = ($2 in installed) ? ci " ✔ " label r : ""
+            # VAUR 没有的 AUR 包带一个标记：危险等级，或者 ?（还没审查完）。AUR 包没有版本号，就放在版本那一列
+            version = sprintf("%-20s", $3)
+            if (danger != "" && $4 != "") {
+                tag = ($4 == "?") ? unreviewed : sprintf(danger, $4)
+                version = (($4 == "?") ? "\033[33m" : "\033[31m") tag r
+                # 按显示宽度补齐：这里是 C locale，按 UTF-8 的首字节数，中文算两格，其余算一格
+                rest = tag
+                width = 2 * gsub(/[\343-\351]/, "", rest) + gsub(/[ -~]/, "", rest) + gsub(/[\302-\342]/, "", rest)
+                for (; width < 20; width++) version = version " "
+            }
 
-            # 隐藏前缀 PKG: 供选中后识别来源（fzf 用 --with-nth 隐藏，不参与显示与搜索）
-            printf "PKG: %s%s%s ", c, $1, r
+            # 隐藏的第一栏：PKG: 供选中后识别来源，后面的 来源/包名 供换列表时识别同一个包（fzf 用 --with-nth 隐藏，不参与显示与搜索）
+            printf "PKG:%s/%s %s%s%s ", ($1 == "vaur") ? "aur" : $1, $2, c, $1, r
 
             # 【修复】：将对齐宽度从 11 调大到 16，确保足以容纳 "archlinuxcn" 等较长源名并留出空格
             for(i=length($1)+1; i<17; i++) printf " "
 
             # 【修复】：将包名的占位从 %-30s 增大到 %-35s，让排版更宽松
-            printf "%-35s %-20s %s\n", $2, $3, status
+            printf "%-35s %s %s\n", $2, version, status
         }
     '
 
-    # Flatpak 行：来源 | 应用名 | App ID，来源用青色；隐藏前缀 FLTK: 供选中后识别来源
+    # Flatpak 行：来源 | 应用名 | App ID，来源用青色；隐藏的第一栏和上面一样，前缀是 FLTK:
     AWK_CMD_FLATPAK='
         FILENAME == ARGV[1] { installed[$1]=1; next }
         {
@@ -60,65 +80,138 @@ if [[ "${1:-}" == "--generate-list" ]]; then
             sub(/[ \t]+$/, "", name)
 
             status = (app_id in installed) ? ci " ✔ " label r : ""
-            printf "FLTK: %s%s%s", cc, origin, r
+            printf "FLTK:%s/%s %s%s%s", origin, app_id, cc, origin, r
             for(i=length(origin); i<16; i++) printf " "
             printf " %-35s %s %s\n", name, app_id, status
         }
     '
 
-    # 1. 优先输出本地已安装包的状态列表（确保界面立刻有反应）
-    pacman -Qq > "$INSTALLED_LIST" || true
+    # shellcheck source=/dev/null
+    source "$AUR_LIB"
+    if [[ "$AUR_ONLY" == true ]]; then LIST_FILE="$CACHE_DIR/list.aur.txt"; else LIST_FILE="$CACHE_DIR/list.all.txt"; fi
 
-    # 2. 官方源数据（--check 只列 AUR，跳过 2 和 3）
-    [[ "$AUR_ONLY" == true ]] || pacman -Sl | awk -v c='\033[34m' -v ci='\033[32m' -v r='\033[0m' \
-        -v label="$MSG_INSTALLED" \
-        "$AWK_CMD" "$INSTALLED_LIST" -
+    list_command() { printf '%q ' "$0" --generate-list "$1" "${LIST_ARGS[@]}"; }
+    # 下面三个的结果没有变，列表就不会变。它们写在列表文件的最后一行，也用来确认文件是完整的
+    args_state() { { printf '%s\n' "${LIST_ARGS[@]}"; stat -L -c '%n %i %y' "$0" "$AUR_LIB"; } | cksum; }   # 参数和程序
+    saved_state() { tail -n 1 "$LIST_FILE" 2>/dev/null | grep -a '^STATE ' || true; }
+    case "$LIST_MODE" in
+        saved)
+            saved_state > "$PAC_LIST_SHOWN" || true
+            head -n -1 "$LIST_FILE"
+            exit 0
+            ;;
+        swap)
+            # reload-sync 做完才换，这期间旧列表照常能用，选中的包也会保留。光标移开过第一行时跟着原来的包走，
+            # 免得按回车时光标下已经是另一个；跟踪会让 fzf 停住约半秒、丢掉输入，所以打字时不用
+            (( ${FZF_POS:-1} <= 1 )) || printf 'track-current+'
+            printf 'reload-sync:%s' "$(list_command saved)"
+            exit 0
+            ;;
+        watch|reload)
+            # 用 setsid 脱开：没做完就关掉 pac，也会做完存下来。这一份不是正在显示的，不能记进 PAC_LIST_SHOWN
+            if [[ "$LIST_MODE" == watch ]]; then LIST_WORK=update; else LIST_WORK=refresh; fi
+            PAC_LIST_SHOWN="" setsid "$0" --generate-list "$LIST_WORK" "${LIST_ARGS[@]}" > /dev/null 2>&1 < /dev/null || true
+            LIST_ACTIONS=""
+            [[ "$LIST_MODE" == watch ]] || LIST_ACTIONS="rebind(ctrl-r)+change-border-label()"
+            LIST_STATE=$(saved_state)
+            if [[ "$LIST_STATE" == "STATE $(args_state) "* && "$LIST_STATE" != "$(cat "$PAC_LIST_SHOWN" 2>/dev/null)" ]]; then
+                LIST_ACTIONS+="${LIST_ACTIONS:++}transform:$(list_command swap)"
+            fi
+            printf '%s' "$LIST_ACTIONS"
+            exit 0
+            ;;
+    esac
 
-    # 3. Flatpak 数据（检测到 flatpak 才出现；没有 remote 或取不到数据时静默跳过）
-    #    优先用本地 AppStream 缓存秒开；缓存为空或 --refresh / Ctrl+R 时实时拉取
-    if [[ "$AUR_ONLY" != true ]] && command -v flatpak >/dev/null 2>&1; then
-        FLATPAK_INSTALLED="${INSTALLED_LIST}.flatpak"
-        flatpak list --app --columns=application > "$FLATPAK_INSTALLED" 2>/dev/null || true
+    repo_state() {
+        # 软件库和已安装的软件包
+        local db
+        db=$(pacman-conf DBPath 2>/dev/null || echo /var/lib/pacman/)
+        { stat -L -c '%n %i %y' /etc/pacman.conf "$db/local" "$db"/sync/*.db 2>/dev/null || true; } | cksum
+    }
+    other_state() {
+        # AUR 看内容，重新下载之后没有变化就不算；Flatpak 看修改时间
+        local user="${FLATPAK_USER_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/flatpak}"
+        local -a files
+        mapfile -t files < <(aur_list_files)
+        { cksum "${files[@]}" 2>/dev/null || true
+          stat -L -c '%n %i %y' /var/lib/flatpak/.changed "$user/.changed" "$user/repo/tmp/cache/summaries" \
+            "${XDG_CACHE_HOME:-$HOME/.cache}/flatpak/system-cache/summaries" 2>/dev/null || true; } | cksum
+    }
 
-        FLATPAK_RAW=""
-        if [[ "$FORCE_REFRESH" != true ]]; then
-            FLATPAK_RAW=$(flatpak remote-ls --app --cached --columns=origin,application,name 2>/dev/null || true)
+    AUR_MAX_AGE=60
+    case "$LIST_MODE" in
+        auto)
+            LIST_STATE=$(saved_state)
+            if [[ "$LIST_STATE" == "STATE $(args_state) "* ]]; then
+                printf '%s\n' "$LIST_STATE" > "$PAC_LIST_SHOWN" || true
+                # 用 setsid 脱开：关掉 pac 也会更新完
+                PAC_LIST_SHOWN="" setsid "$0" --generate-list update "${LIST_ARGS[@]}" < /dev/null > /dev/null 2>&1 &
+                head -n -1 "$LIST_FILE"
+                exit 0
+            fi
+            ;;
+        refresh) AUR_MAX_AGE=0 ;;
+        update)
+            # 同时只有一个在更新；后来的等它做完，多半就没有要做的了
+            exec 8> "$CACHE_DIR/list.lock"
+            flock 8
+            aur_lists_update 60
+            [[ "$(saved_state)" != "STATE $(args_state) $(repo_state) $(other_state)" ]] || exit 0
+            ;;
+    esac
+
+    generate_flatpak() {
+        # 检测到 flatpak 才有；没有 remote 或取不到数据时静默跳过。优先用本地 AppStream 缓存
+        local raw=""
+        command -v flatpak >/dev/null 2>&1 || return 0
+        flatpak list --app --columns=application > "$LIST_TMP/flatpak-installed" 2>/dev/null || true
+        if [[ "$LIST_MODE" != refresh ]]; then
+            raw=$(flatpak remote-ls --app --cached --columns=origin,application,name 2>/dev/null || true)
         fi
-        if [[ -z "$FLATPAK_RAW" ]]; then
-            FLATPAK_RAW=$(flatpak remote-ls --app --columns=origin,application,name 2>/dev/null || true)
+        if [[ -z "$raw" ]]; then
+            raw=$(flatpak remote-ls --app --columns=origin,application,name 2>/dev/null || true)
         fi
-
-        if [[ -n "$FLATPAK_RAW" ]]; then
-            printf '%s\n' "$FLATPAK_RAW" | awk -v cc='\033[36m' -v ci='\033[32m' -v r='\033[0m' \
-                -v label="$MSG_INSTALLED" \
-                "$AWK_CMD_FLATPAK" "$FLATPAK_INSTALLED" -
+        if [[ -z "$raw" && "$LIST_MODE" == refresh ]]; then
+            raw=$(flatpak remote-ls --app --cached --columns=origin,application,name 2>/dev/null || true)
         fi
-    fi
-
-    # 4. AUR 数据逻辑优化
-    NEED_UPDATE=false
-    if [[ "$FORCE_REFRESH" == true ]] || [[ ! -s "$AUR_CACHE" ]]; then
-        NEED_UPDATE=true
-    elif [[ $(find "$AUR_CACHE" -mmin +$((CACHE_TIME / 60)) 2>/dev/null) ]]; then
-        NEED_UPDATE=true
-    fi
-
-    if [[ "$NEED_UPDATE" == true ]]; then
-        # 核心改进：先下载到临时文件，避免直接重定向清空旧缓存
-        TEMP_AUR="${AUR_CACHE}.tmp"
-        if curl -sLf --connect-timeout 5 "$AUR_URL/packages.gz" | zcat > "$TEMP_AUR" 2>/dev/null; then
-            mv "$TEMP_AUR" "$AUR_CACHE"
-        else
-            rm -f "$TEMP_AUR"
+        if [[ -z "$raw" ]]; then
+            # 有 remote 却没有取到：记下来，和「没有变化」区分开，下次打开会再试
+            [[ -z "$(flatpak remotes 2>/dev/null)" ]] || : > "$LIST_TMP/incomplete"
+            return 0
         fi
-    fi
-
-    # 只要缓存文件大于 0，就显示它
-    if [[ -s "$AUR_CACHE" ]]; then
-        awk '{print "aur", $1, "-"}' "$AUR_CACHE" | \
-        awk -v c='\033[35m' -v ci='\033[32m' -v r='\033[0m' \
+        printf '%s\n' "$raw" | awk -v cc='\033[36m' -v ci='\033[32m' -v r='\033[0m' \
             -v label="$MSG_INSTALLED" \
-            "$AWK_CMD" "$INSTALLED_LIST" -
+            "$AWK_CMD_FLATPAK" "$LIST_TMP/flatpak-installed" -
+    }
+    generate_list() {
+        # AUR 和 Flatpak 的数据在后台准备，先列出软件库的，界面立刻有反应。--check 只列 AUR
+        local state
+        state="$(args_state) $(repo_state)"
+        aur_lists_update "$AUR_MAX_AGE" &
+        [[ "$AUR_ONLY" == true ]] || generate_flatpak > "$LIST_TMP/flatpak" &
+        pacman -Qq > "$LIST_TMP/installed"
+        [[ "$AUR_ONLY" == true ]] || pacman -Sl | awk -v c='\033[34m' -v ci='\033[32m' -v r='\033[0m' \
+            -v label="$MSG_INSTALLED" \
+            "$AWK_CMD" "$LIST_TMP/installed" -
+        wait
+        state+=" $(other_state)"
+        [[ ! -e "$LIST_TMP/incomplete" ]] || state+=" incomplete"
+        [[ "$AUR_ONLY" == true ]] || cat "$LIST_TMP/flatpak"
+        aur_list | awk '{ print $1, $2, "-", $3 }' | \
+            awk -v c='\033[35m' -v ci='\033[32m' -v r='\033[0m' \
+                -v label="$MSG_INSTALLED" -v danger="$MSG_DANGER" -v unreviewed="$MSG_UNREVIEWED" \
+                "$AWK_CMD" "$LIST_TMP/installed" -
+        [[ -z "${PAC_LIST_SHOWN:-}" ]] || echo "STATE $state" > "$PAC_LIST_SHOWN"
+        echo "STATE $state" > "$LIST_TMP/state"
+    }
+    find "$CACHE_DIR" -maxdepth 1 -name 'list.tmp.*' -mmin +10 -exec rm -rf {} + 2>/dev/null || true
+    LIST_TMP=$(mktemp -d "$CACHE_DIR/list.tmp.XXXXXX")
+    trap 'rm -rf -- "$LIST_TMP"' EXIT
+    # tee -p：关掉 pac 之后不再显示，但仍然做完存下来，下次打开就能用
+    set +e
+    generate_list | tee -p -- "$LIST_TMP/list"
+    if [[ "${PIPESTATUS[1]}" == 0 && -s "$LIST_TMP/state" ]]; then
+        cat "$LIST_TMP/state" >> "$LIST_TMP/list" && mv -- "$LIST_TMP/list" "$LIST_FILE"
     fi
     exit 0
 fi
@@ -354,10 +447,10 @@ if [[ "$IS_CHINESE_LOCALE" == true ]]; then
     MSG[OPT_NO_AI]="  --no-ai                本次禁用 AI 功能"
     MSG[OPT_CONFIG]="  config                 配置 AI 供应商和 AUR 地址"
     MSG[ENV]="环境变量："
-    MSG[ENV_AI]="  SHORIN_PAC_AI          等同于 --ai"
+    MSG[ENV_AI]="  SHORIN_PAC_AI          指定 AI 供应商，格式和 --ai 相同"
     MSG[ENV_AUR]="  SHORIN_PAC_AUR_URL     等同于 --aururl"
     MSG[OPT_UPGRADE]="  -u, --upgrade          升级所有软件包，包括 AUR"
-    MSG[OPT_NOCONFIRM]="  --noconfirm            不询问确认，不安装中、高风险的 AUR 软件包"
+    MSG[OPT_NOCONFIRM]="  --noconfirm            不询问确认，不安装不安全或中、高风险的 AUR 软件包"
     MSG[OPT_AURURL]="  --aururl <地址>        指定本次使用的 AUR 地址"
     MSG[CLI]="软件包操作（与 pacman 相同，包括 AUR）："
     MSG[CLI_SYU]="  -Syu                   升级所有软件包"
@@ -414,8 +507,10 @@ if [[ "$IS_CHINESE_LOCALE" == true ]]; then
     MSG[UPG_REPO]=">> 正在升级软件库中的软件包："
     MSG[UPG_REPO_FAIL]="错误：系统升级未完成，已跳过 AUR 软件包。"
     MSG[UPG_CHECKING]=">> 正在检查 AUR 软件包更新……"
-    MSG[UPG_MISSING]="\033[1;33m警告：\033[0m不在 %s 中的软件包："
-    MSG[UPG_NONE]="AUR 软件包均为最新版本。"
+    MSG[UPG_MISSING]="\033[1;33m警告：\033[0m不在 AUR 中的软件包："
+    MSG[UPG_UNCHECKED]="\033[1;33m警告：\033[0m无法连接官方 AUR，未检查更新："
+    MSG[UPG_UNSAFE]="\033[1;33m警告：\033[0m%s：VAUR 判定为不安全（危险等级 %s），不会升级"
+    MSG[UPG_NONE]="没有可升级的 AUR 软件包。"
     MSG[UPG_LIST]=">> 可升级的 AUR 软件包："
     MSG[UPG_ASK]="是否全部升级？[Y/n/s] "
     MSG[UPG_PICK_HEADER]="Tab:选择 | Enter:确认 | Esc:取消"
@@ -423,6 +518,8 @@ if [[ "$IS_CHINESE_LOCALE" == true ]]; then
     MSG[INSTALLED]="[已安装]"
     MSG[INSTALLING]=">> 正在安装："
     MSG[INSTALLING_FPK]=">> 正在安装 Flatpak 应用："
+    MSG[SOURCE_SEP]="、"
+    MSG[REFRESHING]="正在刷新……"
     MSG[HEADER]="Tab:多选 | Enter:安装 | Ctrl+R:刷新 | Esc:退出"
     MSG[HEADER_CHECK]="Tab:多选 | Enter:审查 | Ctrl+R:刷新 | Esc:退出"
     MSG[STEP_FAILED]="此步骤未完成，继续安装其余软件包。"
@@ -437,7 +534,19 @@ if [[ "$IS_CHINESE_LOCALE" == true ]]; then
     MSG[AI_UNAVAILABLE]="未找到可用的 AI 供应商，请运行 pac config 配置。"
     MSG[AI_UNAVAILABLE_SHORT]="无法进行 AI 审查。"
     MSG[AI_OFF]="AI 功能已关闭，构建前需手动确认。"
-    MSG[AI_SKIP_VAUR]="软件包来自 VAUR，已经过 AI 审查。"
+    MSG[VAUR_REVIEWED]="软件包来自 VAUR，已经过 AI 审查。"
+    MSG[VAUR_REVIEWED_SOME]="以下软件包来自 VAUR，已经过 AI 审查："
+    MSG[VAUR_NOTICE]="AUR 软件包默认从第三方镜像 VAUR 下载，它会在发布前使用 AI 审查软件包。\n如需使用官方 AUR，请运行：pac config aur official"
+    MSG[VAUR_UNSAFE]="VAUR 判定此软件包不安全，危险等级 %s（最高 10）。"
+    MSG[VAUR_UNSAFE_BODY]="VAUR 判定此软件包不安全。危险等级最高为 10。"
+    MSG[VAUR_NO_STATUS]="无法查询 VAUR 对此软件包的判定。"
+    MSG[VAUR_PENDING]="VAUR 尚未完成对此软件包的审查。"
+    MSG[DANGER_LEVEL]="危险等级 %s"
+    MSG[TAG_DANGER]="[危险等级 %s]"
+    MSG[TAG_UNREVIEWED]="[未审查]"
+    MSG[AUR_FALLBACK]="\033[1;33m警告：\033[0m无法连接 VAUR，本次使用官方 AUR。"
+    MSG[AUR_OFFICIAL_DOWN]="VAUR 中没有此软件包，且无法连接官方 AUR。"
+    MSG[AUR_ERR_STATUS]="错误：无法查询 VAUR 对 %s 的判定，已跳过。"
     MSG[AI_OFF_CHECK]="AI 功能已关闭，无法审查。请运行 pac config ai on 启用。"
     MSG[REVIEW_ASK_PROMPT_NOAI]="是否跳过审查并安装？[y/N] "
     MSG[INSTALL_RISK_LOW]="🟢低风险"
@@ -504,10 +613,10 @@ else
     MSG[OPT_NO_AI]="  --no-ai                Disable AI for this run"
     MSG[OPT_CONFIG]="  config                 Configure the AI provider and the AUR address"
     MSG[ENV]="Environment:"
-    MSG[ENV_AI]="  SHORIN_PAC_AI          Same as --ai"
+    MSG[ENV_AI]="  SHORIN_PAC_AI          AI provider to use, in the same format as --ai"
     MSG[ENV_AUR]="  SHORIN_PAC_AUR_URL     Same as --aururl"
     MSG[OPT_UPGRADE]="  -u, --upgrade          Upgrade all packages, including the AUR"
-    MSG[OPT_NOCONFIRM]="  --noconfirm            Do not ask for confirmation; skip medium and high risk AUR packages"
+    MSG[OPT_NOCONFIRM]="  --noconfirm            Do not ask for confirmation; skip unsafe, medium and high risk AUR packages"
     MSG[OPT_AURURL]="  --aururl <url>         AUR address for this run"
     MSG[CLI]="Package operations (same as pacman, including the AUR):"
     MSG[CLI_SYU]="  -Syu                   Upgrade all packages"
@@ -564,8 +673,10 @@ else
     MSG[UPG_REPO]=">> Upgrading repo packages:"
     MSG[UPG_REPO_FAIL]="Error: the system upgrade did not complete. AUR packages were skipped."
     MSG[UPG_CHECKING]=">> Checking for AUR upgrades..."
-    MSG[UPG_MISSING]="\033[1;33mwarning:\033[0m packages not found in %s: "
-    MSG[UPG_NONE]="All AUR packages are up to date."
+    MSG[UPG_MISSING]="\033[1;33mwarning:\033[0m packages not found in the AUR: "
+    MSG[UPG_UNCHECKED]="\033[1;33mwarning:\033[0m could not connect to the official AUR; not checked for upgrades: "
+    MSG[UPG_UNSAFE]="\033[1;33mwarning:\033[0m %s: rated unsafe by VAUR (danger level %s), will not be upgraded"
+    MSG[UPG_NONE]="No AUR packages to upgrade."
     MSG[UPG_LIST]=">> AUR packages to upgrade:"
     MSG[UPG_ASK]="Upgrade all? [Y/n/s] "
     MSG[UPG_PICK_HEADER]="Tab:select | Enter:confirm | Esc:cancel"
@@ -573,6 +684,8 @@ else
     MSG[INSTALLED]="[Installed]"
     MSG[INSTALLING]=">> Installing: "
     MSG[INSTALLING_FPK]=">> Installing Flatpak apps: "
+    MSG[SOURCE_SEP]=", "
+    MSG[REFRESHING]="Refreshing..."
     MSG[HEADER]="Tab:select | Enter:install | Ctrl+R:refresh | Esc:quit"
     MSG[HEADER_CHECK]="Tab:select | Enter:review | Ctrl+R:refresh | Esc:quit"
     MSG[STEP_FAILED]="This step did not complete; continuing with the remaining packages."
@@ -587,7 +700,19 @@ else
     MSG[AI_UNAVAILABLE]="No usable AI provider found. Run 'pac config' to set one up."
     MSG[AI_UNAVAILABLE_SHORT]="AI review is unavailable."
     MSG[AI_OFF]="AI features are off. Confirm each build manually."
-    MSG[AI_SKIP_VAUR]="Packages come from VAUR and have already been reviewed by AI."
+    MSG[VAUR_REVIEWED]="Packages come from VAUR and have already been reviewed by AI."
+    MSG[VAUR_REVIEWED_SOME]="These packages come from VAUR and have already been reviewed by AI: "
+    MSG[VAUR_NOTICE]="AUR packages are downloaded from VAUR by default, a third-party mirror that reviews packages with AI before publishing them.\nTo use the official AUR instead, run: pac config aur official"
+    MSG[VAUR_UNSAFE]="VAUR rated this package unsafe, danger level %s (out of 10)."
+    MSG[VAUR_UNSAFE_BODY]="VAUR rated this package unsafe. The highest danger level is 10."
+    MSG[VAUR_NO_STATUS]="Could not get VAUR's rating of this package."
+    MSG[VAUR_PENDING]="VAUR has not finished reviewing this package."
+    MSG[DANGER_LEVEL]="Danger level %s"
+    MSG[TAG_DANGER]="[Danger level %s]"
+    MSG[TAG_UNREVIEWED]="[Not reviewed]"
+    MSG[AUR_FALLBACK]="\033[1;33mwarning:\033[0m could not connect to VAUR; using the official AUR for this run."
+    MSG[AUR_OFFICIAL_DOWN]="VAUR does not have this package, and the official AUR could not be reached."
+    MSG[AUR_ERR_STATUS]="Error: could not get VAUR's rating of %s. Skipped."
     MSG[AI_OFF_CHECK]="AI features are off, so nothing can be reviewed. Run 'pac config ai on' to enable them."
     MSG[REVIEW_ASK_PROMPT_NOAI]="Skip the review and install? [y/N] "
     MSG[INSTALL_RISK_LOW]="🟢Low risk"
@@ -688,9 +813,12 @@ if [[ -n "$OPT_AUR_URL" && ! "$OPT_AUR_URL" =~ ^https?://[^[:space:]/]+(/[^[:spa
 fi
 if [[ -n "$OPT_AUR_RPC" ]]; then
     OPT_AUR_RPC="${OPT_AUR_RPC%\?}"
-    if [[ "${OPT_AUR_RPC%/}" != "${OPT_AUR_URL:-https://aur.archlinux.org}/rpc" ]]; then
+    # 要和实际使用的地址一致，先后和 lib/aur.sh 里一样
+    AUR_IN_USE="${OPT_AUR_URL:-${SHORIN_PAC_AUR_URL:-$(jq -r '.aur_url // empty' "${XDG_CONFIG_HOME:-$HOME/.config}/shorin-pac/config.json" 2>/dev/null || true)}}"
+    AUR_IN_USE="${AUR_IN_USE:-https://vaur.butterfly.so}"
+    if [[ "${OPT_AUR_RPC%/}" != "${AUR_IN_USE%/}/rpc" ]]; then
         # shellcheck disable=SC2059
-        printf "${MSG[ERR_AUR_RPC]}\n" "${OPT_AUR_URL:-https://aur.archlinux.org}" >&2
+        printf "${MSG[ERR_AUR_RPC]}\n" "${AUR_IN_USE%/}" >&2
         exit 1
     fi
 fi
@@ -720,7 +848,7 @@ source "$AUR_LIB"
 
 # fzf 预览 AUR 包：pac --aur-info <包名> <缓存目录>
 if [[ -n "$AUR_INFO_PKG" ]]; then
-    aur_preview "$AUR_INFO_PKG" "${AUR_INFO_DIR:-/nonexistent}"
+    aur_preview "$AUR_INFO_PKG" "${AUR_INFO_DIR:-/nonexistent}" true || true
     exit 0
 fi
 
@@ -737,23 +865,15 @@ fi
 # --- 6. 异步逻辑与文件安全设置 (XDG 规范缓存) ---
 TMP_DIR=$(mktemp -d -t pac_fzf.XXXXXX)
 TARGET_FILE="${TMP_DIR}/target"
-INSTALLED_LIST="${TMP_DIR}/installed"
 PIPE_FIFO="${TMP_DIR}/fifo"
 mkfifo "$PIPE_FIFO"
 
 mkdir -p "$CACHE_DIR"
 
-# 各个源的包不完全一样，列表按来源分开缓存，临时用 --aururl 换源时也不会混用
-AUR_CACHE="${CACHE_DIR}/aur_packages.gz.txt"
-if [[ "$AUR_URL" != "$AUR_OFFICIAL_URL" ]]; then
-    AUR_CACHE="${AUR_URL#*://}"
-    AUR_CACHE="${CACHE_DIR}/aur_packages.${AUR_CACHE//[^a-zA-Z0-9.-]/_}.gz.txt"
-fi
-
 # 【终极修复预览颜色】
 # 这段 AWK 代码负责准确识别“属性键”（例如 名字 : ），扒掉可能破坏颜色的隐藏 ANSI 码，再给它染上加粗青色。
 AWK_PREVIEW='{
-    if (match($0, /^[ \t]*[^:：]+[:：]/)) {
+    if ($0 !~ /^\033\[3[13]m/ && match($0, /^[ \t]*[^:：]+[:：]/)) {
         key = substr($0, 1, RLENGTH);
         val = substr($0, RLENGTH + 1);
         gsub(/\033\[[0-9;]*[a-zA-Z]/, "", key);
@@ -764,7 +884,7 @@ AWK_PREVIEW='{
 }'
 
 # 必须在 fzf 子进程内独立执行 export LC_ALL，防止被全局 C 环境干扰导致不认中文冒号。
-# 隐藏前缀区分来源：PKG: 官方源走 pacman -Si、AUR 走 pac 自己查 RPC，FLTK: 走 flatpak remote-info。
+# 隐藏前缀区分来源：PKG: 官方源走 pacman -Si、AUR（aur、vaur）走 pac 自己查 RPC，FLTK: 走 flatpak remote-info。
 PREVIEW_CMD="
 line={}
 export LC_ALL=\"$ORIGINAL_LANG\"
@@ -775,7 +895,7 @@ if [[ \"\$line\" == FLTK:* ]]; then
 else
     repo=\$(printf '%s' \"\$line\" | awk '{print \$2}')
     pkg=\$(printf '%s' \"\$line\" | awk '{print \$3}')
-    if [[ \"\$repo\" == aur ]]; then
+    if [[ \"\$repo\" == aur || \"\$repo\" == vaur ]]; then
         $(printf '%q' "$SCRIPT_PATH") --aur-info \"\$pkg\" $(printf '%q' "$TMP_DIR")
     else
         pacman --color=always -Si \"\$repo/\$pkg\"
@@ -921,7 +1041,7 @@ build_review_dossier() {
         --connect-timeout 10 --max-time 30 \
         --max-filesize "$REVIEW_MAX_DOSSIER_BYTES" \
         --get --data-urlencode "arg[]=${pkg}" \
-        "$AUR_URL/rpc/v5/info"); then
+        "$(aur_base_url "${AUR_PKG_BASE[$pkg]:-}")/rpc/v5/info"); then
         echo "${MSG[ERR_REVIEW_METADATA]}" >&2
         return 1
     fi
@@ -1091,17 +1211,10 @@ review_is_core_file() {
 load_ai_lib() {
     # 加载供应商层并解析本次使用的供应商/模型；失败返回 1。
     # 失败分两种，调用方要分开处理：AI_OFF=true 是用户自己关的（--no-ai 或
-    # pac config ai off）或者用的是 VAUR，不算异常，不该报错也不该追问；其余是真的没有可用供应商。
+    # pac config ai off），不算异常，不该报错也不该追问；其余是真的没有可用供应商。
     AI_OFF=false
-    AI_SKIP_VAUR=false
     if [[ "$NO_AI" == true ]]; then
         AI_OFF=true
-        return 1
-    fi
-    # 用 --check 或 --ai 明确要求时仍然审查
-    if aur_is_vaur && [[ "$CHECK_ONLY" != true && -z "$AI_SPEC$AI_MODEL_OVERRIDE" ]]; then
-        AI_OFF=true
-        AI_SKIP_VAUR=true
         return 1
     fi
     if [[ -z "$AI_LIB" ]]; then
@@ -1342,12 +1455,13 @@ def bar($s): "\u001b[35m" + $s + reset;
   | (.[1:] | join(" ")) | wrap([$cols - 4 - $n, 16] | max)
   | to_entries[] | (if .key == 0 then $lead else " " * $n // "" end) + .value ]
 | to_entries[]
-| if .key == 0 then bar("╭─") + " " + .value elif .value == "" then bar("│") else bar("│") + " " + .value end'
+| if .key == 0 then bar("╭─") + " " + .value, bar("│") elif .value == "" then bar("│") else bar("│") + " " + .value end'
 
 box_line() { printf '%s\x1f%s\n' "$1" "$2"; }
 
 box() {
-    # 标准输入是若干 box_line，第一行是框的标题。框底由调用的地方画，提问就写在那一行
+    # 标准输入是若干 box_line，第一行是框的标题。框底由调用的地方用 box_end 画，提问就写在那一行；
+    # 标题之后、框底之前各空一行
     local cols
     { cols=$(tput cols < /dev/tty); } 2>/dev/null || cols=80
     (( cols <= 90 )) || cols=90   # 再宽一行就太长了，不好读
@@ -1436,7 +1550,7 @@ review_low_box() {
     } | box
 }
 
-box_end() { printf '\033[35m╰─\033[0m %s' "${1:-}"; }
+box_end() { printf '\033[35m│\n╰─\033[0m %s' "${1:-}"; }
 
 review_risk_label() {
     case "$REVIEW_RISK" in
@@ -1652,19 +1766,83 @@ show_reviewed() {
     return 0
 }
 
+aur_confirm_unsafe() {
+    # aur_confirm_unsafe PKGBASE...：VAUR 判为不安全的逐个问，默认不装；--check 时只显示。
+    # 不装它，需要它的包、只有它才需要的依赖也都跳过
+    local base finding answer
+    for base in "$@"; do
+        [[ -n "${AUR_BASE_DANGER[$base]:-}" && "${AUR_DECISION[$base]}" != skip ]] || continue
+        echo
+        {
+            # shellcheck disable=SC2059
+            box_line "" $'\033[1;31m'"✘ $(printf "${MSG[DANGER_LEVEL]}" "${AUR_BASE_DANGER[$base]}")${RESET} ${BOLD}$(review_name "$base")${RESET}"
+            box_line "" "${MSG[VAUR_UNSAFE_BODY]}"
+            while IFS= read -r finding; do
+                [[ -z "$finding" ]] || box_line "- " "$finding"
+            done <<< "${AUR_BASE_FINDINGS[$base]:-}"
+        } | box
+        if [[ "$CHECK_ONLY" == true ]]; then
+            box_end; echo
+            continue
+        fi
+        # shellcheck disable=SC2059
+        box_end "$(printf "${MSG[INSTALL_ANYWAY]}" "$(aur_base_label "$base")")"
+        pac_read_risky answer || answer=n
+        case "$answer" in
+            y|Y|yes|YES) ;;
+            *)
+                AUR_DECISION[$base]=skip
+                echo -e "\n\033[33m${MSG[SKIPPED]}\033[0m$(aur_base_label "$base")"
+                aur_propagate_skips
+                aur_drop_unneeded
+                ;;
+        esac
+    done
+}
+
 aur_review_plan() {
-    # 决定每个 pkgbase 装不装，写进 AUR_DECISION：问一次要不要审查 → 并行审查 → 逐框看报告并决定。
+    # 决定每个 pkgbase 装不装，写进 AUR_DECISION。
+    # 用 VAUR 时分三步：先问它判为不安全的，再审查它没有的，最后统一确认它有的；用别的地址时全部要审查。
     # bases 倒着走构建顺序：你选的包在前，它们的 AUR 依赖在后。
-    local i base answer decision="" names=""
-    local -a bases=()
+    local i base names=""
+    local -a bases=() review=() ready=()
     REVIEW_FAILURE_COUNT=0
     for (( i = ${#AUR_BASE_ORDER[@]} - 1; i >= 0; i-- )); do bases+=("${AUR_BASE_ORDER[i]}"); done
+    # 先都算作要装，这样随时能判断一个依赖还有没有包需要它；下面每个包都会问到
+    for base in "${bases[@]}"; do AUR_DECISION[$base]=unreviewed; done
+    aur_confirm_unsafe "${bases[@]}"
 
-    if [[ "$AI_SKIP_VAUR" == true ]]; then
-        echo -e "\n\033[90m${MSG[AI_SKIP_VAUR]}\033[0m"
-        aur_manual_confirm "${bases[@]}"
-        return 0
+    for base in "${bases[@]}"; do
+        [[ "${AUR_DECISION[$base]}" != skip ]] || continue
+        if [[ "$VAUR_TRUST" == true && "${AUR_BASE_SOURCE[$base]}" == vaur ]]; then ready+=("$base"); else review+=("$base"); fi
+    done
+    if (( ${#review[@]} )); then
+        [[ "$VAUR_TRUST" != true ]] || prepare_ai
+        aur_review_bases "${review[@]}"
     fi
+
+    (( ${#ready[@]} )) || return 0
+    if (( ${#review[@]} )); then
+        aur_propagate_skips
+        aur_drop_unneeded
+        bases=("${ready[@]}") ready=()
+        for base in "${bases[@]}"; do [[ "${AUR_DECISION[$base]}" == skip ]] || ready+=("$base"); done
+        (( ${#ready[@]} )) || return 0
+    fi
+    # 只有一部分来自 VAUR 时列出是哪些
+    if (( ${#ready[@]} < ${#AUR_BASE_ORDER[@]} )); then
+        for base in "${ready[@]}"; do names+=" $(aur_base_label "$base")"; done
+        echo -e "\n\033[90m${MSG[VAUR_REVIEWED_SOME]}${names# }\033[0m"
+    else
+        echo -e "\n\033[90m${MSG[VAUR_REVIEWED]}\033[0m"
+    fi
+    aur_manual_confirm "${ready[@]}"
+}
+
+aur_review_bases() {
+    # aur_review_bases PKGBASE...：问一次要不要审查 → 并行审查 → 逐框看报告并决定
+    local base answer decision="" names=""
+    local -a bases=("$@")
     if [[ "$AI_OFF" == true ]]; then
         echo -e "\n\033[90m${MSG[AI_OFF]}\033[0m"
         for base in "${bases[@]}"; do
@@ -1689,7 +1867,7 @@ aur_review_plan() {
         # 刚在首次引导里启用了 AI，不重复询问
         if [[ "${AI_JUST_ENABLED:-false}" == true && "$AI_LOADED" == true ]]; then AI_JUST_ENABLED=false; break; fi
         echo
-        echo -e "\033[35m╭─ ${MSG[REVIEW_ASK_TITLE]}\033[0m"
+        echo -e "\033[35m╭─ ${MSG[REVIEW_ASK_TITLE]}\n│\033[0m"
         # shellcheck disable=SC2059
         printf "\033[35m│\033[0m ${MSG[REVIEW_ASK_BODY]}\n" "${#bases[@]}" \
             "${names% }"
@@ -1698,7 +1876,7 @@ aur_review_plan() {
             echo -e "\033[35m│\033[0m \033[90m${MSG[REVIEW_ASK_HINT]}\033[0m"
             # shellcheck disable=SC2059
             printf "\033[35m│\033[0m \033[90m${MSG[REVIEW_MODEL]}\033[0m\n" "$(ai_describe_selection)"
-            printf "\033[35m╰─\033[0m %s" "${MSG[REVIEW_ASK_PROMPT]}"
+            box_end "${MSG[REVIEW_ASK_PROMPT]}"
             # 读不到输入（不是终端）时一个都不装，不能当成「不审查直接装」
             pac_read answer || { decision=skip; break; }
             case "${answer:-Y}" in
@@ -1712,7 +1890,7 @@ aur_review_plan() {
             esac
         else
             echo -e "\033[35m│\033[0m \033[31m${MSG[AI_UNAVAILABLE_SHORT]}\033[0m"
-            printf "\033[35m╰─\033[0m %s" "${MSG[REVIEW_ASK_PROMPT_NOAI]}"
+            box_end "${MSG[REVIEW_ASK_PROMPT_NOAI]}"
             pac_read_risky answer || answer=n
             case "$answer" in
                 y|Y|yes|YES) decision=unreviewed ;;
@@ -1733,10 +1911,8 @@ aur_review_plan() {
     show_reviewed "${bases[@]}"
 }
 
-install_aur_packages() {
-    # install_aur_packages TARGET...：解析依赖、逐个审查、按顺序构建安装
-    AI_LOADED=false
-    AI_OFF=false
+prepare_ai() {
+    # 准备本次审查用的 AI，首次使用时会先引导
     if ! load_ai_lib; then
         if [[ "$AI_OFF" == true ]]; then
             # --check 早在参数解析时就和 --no-ai 互斥了，这里挡的是配置里关掉的情况
@@ -1749,6 +1925,27 @@ install_aur_packages() {
             echo -e "\033[33m${MSG[AI_UNAVAILABLE]}\033[0m" >&2
         fi
     fi
+}
+
+vaur_notice() {
+    # 没有自己选过 AUR 地址的，第一次用到默认的 VAUR 时说明一次
+    aur_is_vaur && [[ -z "${SHORIN_PAC_AUR_URL:-}" && -z "$(aur_configured_url)" && -n "$AI_LIB" ]] || return 0
+    [[ "$(jq -r '.aur_notice_done' "${XDG_CONFIG_HOME:-$HOME/.config}/shorin-pac/config.json" 2>/dev/null)" != true ]] || return 0
+    echo -e "\n${MSG[VAUR_NOTICE]}"
+    # shellcheck source=/dev/null
+    ( source "$AI_LIB"; ai_init && ai_config_update '.aur_notice_done = true' ) >/dev/null 2>&1 || true
+}
+
+install_aur_packages() {
+    # install_aur_packages TARGET...：解析依赖、逐个审查、按顺序构建安装
+    AI_LOADED=false
+    AI_OFF=false
+    aur_select_source
+    vaur_notice
+    # 来自 VAUR 的不再用 AI 审查，要等解析完才知道有没有别的；用 --check 或 --ai 明确要求时全部审查
+    VAUR_TRUST=false
+    if aur_is_vaur && [[ "$CHECK_ONLY" != true && -z "$AI_SPEC$AI_MODEL_OVERRIDE" ]]; then VAUR_TRUST=true; fi
+    [[ "$VAUR_TRUST" == true ]] || prepare_ai
 
     if [[ "$CHECK_ONLY" == true ]]; then
         command -v git >/dev/null 2>&1 || { echo -e "\033[31m${MSG[AUR_ERR_NO_GIT]}\033[0m" >&2; exit 1; }
@@ -1794,9 +1991,11 @@ run_upgrade() {
 
 pick_aur_upgrades() {
     # pick_aur_upgrades [包名...]：列出 AUR 上有新版本的包，问要升级哪些，写进 PICKED；给了包名就只看这几个
-    local answer="" i line name old new only="$*" vcs_note=""
-    local -a outdated=() names=() missing=()
+    local answer="" line name old new state only="$*" vcs_note=""
+    local -a outdated=() names=() missing=() unchecked=() rows=()
     PICKED=()
+    aur_select_source
+    vaur_notice
     # 装有开发版软件包时才需要说明它们的版本号规则
     grep -qE -- '-(git|svn|hg|bzr|fossil)$' <<< "$(pacman -Qmq 2>/dev/null)" && vcs_note="${MSG[UPG_VCS_NOTE]}"
     echo
@@ -1813,17 +2012,22 @@ pick_aur_upgrades() {
         done
         outdated=("${kept[@]}")
     fi
-    # 所选的源里没有的包查不到更新，像 pacman 那样给一条警告；写进 IgnorePkg 就不再提示
-    for i in "${!outdated[@]}"; do
-        read -r name old new <<< "${outdated[i]}"
-        [[ -z "$new" ]] || continue
-        missing+=("$name")
-        unset "outdated[i]"
+    # 不能升级的像 pacman 那样给一条警告；写进 IgnorePkg 就不再提示
+    for line in "${outdated[@]}"; do
+        read -r name old new state <<< "$line"
+        case "$state" in
+            missing) missing+=("$name") ;;
+            unchecked) unchecked+=("$name") ;;
+            unsafe:*)
+                # shellcheck disable=SC2059
+                printf "${MSG[UPG_UNSAFE]}\n" "$name" "${state#*:}" >&2
+                ;;
+            *) rows+=("$line") ;;
+        esac
     done
-    outdated=("${outdated[@]}")
-    if (( ${#missing[@]} )); then
-        printf "${MSG[UPG_MISSING]}%s\n" "$(aur_source_name)" "${missing[*]}" >&2
-    fi
+    outdated=("${rows[@]}") rows=()
+    (( ${#missing[@]} == 0 )) || echo -e "${MSG[UPG_MISSING]}${missing[*]}" >&2
+    (( ${#unchecked[@]} == 0 )) || echo -e "${MSG[UPG_UNCHECKED]}${unchecked[*]}" >&2
     if (( ${#outdated[@]} == 0 )); then
         echo -e "\033[32m${MSG[UPG_NONE]}\033[0m"
         [[ -z "$vcs_note" ]] || echo -e "\033[90m${vcs_note}\033[0m"
@@ -1834,9 +2038,11 @@ pick_aur_upgrades() {
 
     echo -e "\033[35m${MSG[UPG_LIST]}\033[0m"
     for line in "${outdated[@]}"; do
-        read -r name old new <<< "$line"
-        printf "   %-36s \033[90m%s\033[0m -> \033[32m%s\033[0m\n" "$name" "$old" "$new"
+        read -r name old new state <<< "$line"
+        if [[ "$state" == unreviewed ]]; then state="${MSG[TAG_UNREVIEWED]}"; else state=""; fi
+        printf "   %-36s \033[90m%s\033[0m -> \033[32m%s\033[0m%s\n" "$name" "$old" "$new" "${state:+  $'\033[33m'$state$'\033[0m'}"
         names+=("$name")
+        rows+=("$name $old -> $new${state:+  $state}")
     done
     echo
     [[ -z "$vcs_note" ]] || echo -e "\033[90m${vcs_note}\033[0m\n"
@@ -1846,7 +2052,7 @@ pick_aur_upgrades() {
         y|Y|yes|YES) PICKED=("${names[@]}") ;;
         s|S)
             command -v fzf >/dev/null 2>&1 || { echo "${MSG[ERR_FZF]}" >&2; exit 1; }
-            mapfile -t PICKED < <(printf '%s\n' "${outdated[@]}" |
+            mapfile -t PICKED < <(printf '%s\n' "${rows[@]}" |
                 fzf --multi --bind 'load:select-all' --height=60% --layout=reverse --border \
                     --header "${MSG[UPG_PICK_HEADER]}" | awk '{print $1}' || true)
             ;;
@@ -1871,8 +2077,8 @@ cli_sync() {
         refresh=""
     fi
     for t in "${QUERY_ARGS[@]}"; do
-        if [[ "$t" == aur/* ]]; then
-            aur+=("${t#aur/}")
+        if [[ "$t" == aur/* || "$t" == vaur/* ]]; then
+            aur+=("${t#*/}")
         elif [[ "$t" == */* || "$ONLY" == repo ]]; then
             repo_pkgs+=("$t")
         elif [[ "$ONLY" == aur ]] || ! aur_in_repos "$t"; then
@@ -1896,6 +2102,7 @@ cli_sync() {
         # --needed：AUR 上的版本不比本机新就不用重新构建
         local info ver have
         local -a kept=()
+        aur_select_source
         if ! info=$(aur_rpc_info "${aur[@]}"); then
             printf "${MSG[AUR_ERR_RPC]}\n" "$AUR_URL" >&2
             return 1
@@ -1929,6 +2136,7 @@ cli_search() {
         LC_ALL="$ORIGINAL_LANG" pacman "-S$OP_FLAGS" "${OP_OPTS[@]}" -- "${QUERY_ARGS[@]}" && found=0
     fi
     if [[ "$ONLY" != repo && ${#QUERY_ARGS[@]} -gt 0 ]]; then
+        aur_select_source
         aur_search "$quiet" "${QUERY_ARGS[@]}" && found=0
     fi
     return "$found"
@@ -1936,22 +2144,26 @@ cli_search() {
 
 cli_info() {
     # pac -Si：官方源里有的问 pacman，其余的查 AUR
-    local t out rc=0
+    local t out rc=0 color=false
+    [[ ! -t 1 ]] || color=true
     if (( ${#QUERY_ARGS[@]} == 0 )); then
         LC_ALL="$ORIGINAL_LANG" pacman "-S$OP_FLAGS" "${OP_OPTS[@]}"
         return
     fi
     for t in "${QUERY_ARGS[@]}"; do
-        if [[ "$t" != aur/* && "$ONLY" != aur ]] &&
+        if [[ "$t" != aur/* && "$t" != vaur/* && "$ONLY" != aur ]] &&
             { [[ "$ONLY" == repo || "$t" == */* ]] || pacman -Si -- "$t" >/dev/null 2>&1; }; then
             LC_ALL="$ORIGINAL_LANG" pacman "-S$OP_FLAGS" "${OP_OPTS[@]}" -- "$t" || rc=1
             continue
         fi
-        out=$(aur_preview "${t#aur/}" /nonexistent)
-        if [[ -n "$out" ]]; then
+        aur_select_source
+        if ! out=$(aur_preview "${t#*/}" /nonexistent "$color"); then
+            aur_not_found "${t#*/}" '[{"Source":"error"}]'
+            rc=1
+        elif [[ -n "$out" ]]; then
             printf '%s\n\n' "$out"
         else
-            aur_not_found "${t#aur/}"
+            aur_not_found "${t#*/}" '[]'
             rc=1
         fi
     done
@@ -1960,20 +2172,22 @@ cli_info() {
 
 cli_query_upgrades() {
     # pac -Qu：pacman 数据库里的，加上 AUR 上有新版本的
-    local line name old new found=1 bold="" green="" off=""
+    local line name old new state failed="" found=1 bold="" green="" off=""
     if [[ "$ONLY" != aur ]]; then
         LC_ALL="$ORIGINAL_LANG" pacman "-Q$OP_FLAGS" "${OP_OPTS[@]}" -- "${QUERY_ARGS[@]}" && found=0
     fi
     # -n 只看官方源的包
     [[ "$ONLY" != repo && "$OP_FLAGS" != *n* ]] || return "$found"
+    aur_select_source
     if ! line=$(aur_outdated); then
         printf "${MSG[AUR_ERR_RPC]}\n" "$AUR_URL" >&2
         return 1
     fi
     if [[ -t 1 ]]; then bold=$'\033[1m' green=$'\033[1;32m' off=$'\033[0m'; fi
-    while read -r name old new; do
-        [[ -n "$new" ]] || continue
+    while read -r name old new state; do
         [[ ${#QUERY_ARGS[@]} -eq 0 || " ${QUERY_ARGS[*]} " == *" $name "* ]] || continue
+        [[ "$state" != unchecked ]] || failed+=" $name"
+        [[ "$state" == ok || "$state" == unreviewed ]] || continue
         found=0
         if [[ "$OP_FLAGS" == *q* ]]; then
             echo "$name"
@@ -1981,6 +2195,7 @@ cli_query_upgrades() {
             echo "$bold$name $green$old$off -> $green$new$off"
         fi
     done <<< "$line"
+    [[ -z "$failed" ]] || echo -e "${MSG[UPG_UNCHECKED]}${failed# }" >&2
     return "$found"
 }
 
@@ -2041,37 +2256,45 @@ fi
 
 # --- 8. 数据生成器 (后台运行) ---
 # 利用内部自调用作为守护进程生成初始列表
-"$SCRIPT_PATH" --generate-list "$FORCE_REFRESH" "$INSTALLED_LIST" "$AUR_CACHE" "${MSG[INSTALLED]}" "$AUR_URL" "$CHECK_ONLY" > "$PIPE_FIFO" 2>/dev/null &
+LIST_ARGS=("$CACHE_DIR" "${MSG[INSTALLED]}" "$AUR_URL" "$CHECK_ONLY" "$AUR_LIB" "${MSG[TAG_DANGER]}" "${MSG[TAG_UNREVIEWED]}")
+export PAC_LIST_SHOWN="$TMP_DIR/shown"   # 正在显示的是哪一份列表
+# 用 setsid 和终端脱开：关掉窗口也会把列表做完、存下来
+LIST_MODE=auto
+if [[ "$FORCE_REFRESH" == true ]]; then LIST_MODE=refresh; fi
+setsid "$SCRIPT_PATH" --generate-list "$LIST_MODE" "${LIST_ARGS[@]}" > "$PIPE_FIFO" 2>/dev/null &
 PID_GEN=$!
 
 # --- 9. 交互式 FZF 渲染 ---
-COLOR_YELLOW=$'\033[33m'
-COLOR_CYAN=$'\033[36m'
-COLOR_RESET=$'\033[0m'
-AUR_LABEL=$(aur_source_name)
+# 顶部最后写明列表里有哪些来源，颜色和列表里的一样
+FZF_HEADER="${MSG[HEADER]} | "$'\033[34mPacman\033[0m'"${MSG[SOURCE_SEP]}"$'\033[35mAUR\033[0m'
 if [[ "$CHECK_ONLY" == true ]]; then
-    FZF_HEADER="${MSG[HEADER_CHECK]} | ${COLOR_YELLOW}${AUR_LABEL}${COLOR_RESET}"
-else
-    FZF_HEADER="${MSG[HEADER]} | ${COLOR_YELLOW}pacman + ${AUR_LABEL}${COLOR_RESET}"
-fi
-if [[ "$HAS_FLATPAK" == true && "$CHECK_ONLY" != true ]]; then
-    FZF_HEADER+=" & ${COLOR_CYAN}Flatpak${COLOR_RESET}"
+    FZF_HEADER="${MSG[HEADER_CHECK]} | "$'\033[35mAUR\033[0m'
+elif [[ "$HAS_FLATPAK" == true ]]; then
+    FZF_HEADER+="${MSG[SOURCE_SEP]}"$'\033[36mFlatpak\033[0m'
 fi
 
-# 构造安全的 reload 命令
-RELOAD_CMD=$(printf "%q " "$SCRIPT_PATH" --generate-list true "$INSTALLED_LIST" "$AUR_CACHE" "${MSG[INSTALLED]}" "$AUR_URL" "$CHECK_ONLY")
+list_command() { printf '%q ' "$SCRIPT_PATH" --generate-list "$1" "${LIST_ARGS[@]}"; }
+# 正在显示上次的列表时，更新好了就换成新的；Ctrl+R 也是在后台刷新，做好了再换，刷新完之前再按没有作用。
+# 换的时候靠隐藏的第一栏保留选中的包，旧版 fzf 没有 --id-nth：后台更新的等下次打开再用，Ctrl+R 直接重新读
+FZF_LIVE=(--bind "ctrl-r:reload:$(list_command refresh)")
+if [[ "$(fzf --help 2>/dev/null)" == *--id-nth* ]]; then
+    FZF_LIVE=(--id-nth=1
+        --bind "load:unbind(load)+bg-transform:$(list_command watch)"
+        --bind "ctrl-r:unbind(ctrl-r)+change-border-label( ${MSG[REFRESHING]} )+bg-transform:$(list_command reload)")
+fi
 
+PID_GEN=""   # fzf 开始读列表之后就不用结束它了
 set +e
 fzf --multi --ansi \
     --preview "$PREVIEW_CMD" \
     --preview-window=down:55%:wrap \
     --height=95% --layout=reverse --border \
     --bind "alt-j:last,alt-k:first" \
-    --bind "ctrl-r:reload($RELOAD_CMD)" \
     --tiebreak=index \
     --with-nth=2.. \
     --header "$FZF_HEADER" \
     --query "${QUERY_ARGS[*]:-}" \
+    "${FZF_LIVE[@]}" \
     < "$PIPE_FIFO" \
     > "$TARGET_FILE"
 FZF_EXIT=$?
@@ -2102,7 +2325,7 @@ if [[ $FZF_EXIT -eq 0 ]] && [[ -s "$TARGET_FILE" ]]; then
         pkg=$(echo "$clean" | awk '{print $3}')
         if [[ -z "$repo" || -z "$pkg" ]]; then
             continue
-        elif [[ "$repo" == "aur" ]]; then
+        elif [[ "$repo" == aur || "$repo" == vaur ]]; then
             AUR_PACKAGES+=("$pkg")
         else
             REPO_PACKAGES+=("$repo/$pkg")

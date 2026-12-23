@@ -1,10 +1,21 @@
 #!/usr/bin/env bash
 # 假 fzf：读完候选，返回 FAKE_FZF 里写好的选择；没有写就当作按了 Esc。
 # FAKE_FZF_STEPS 每行一个正则，第几次调用就选第几个匹配到的候选；对不上或用完了当作按了 Esc。
+[[ "${1:-}" != --help ]] || { echo "--id-nth=N"; exit 0; }
+[[ -z "${FAKE_FZF_QUIT:-}" ]] || exit 130   # 不等列表读完就退出
 [[ -z "${STUB_LOG:-}" ]] || printf '%s\n' "$*" >> "$STUB_LOG.fzf"
 if [[ -n "${FAKE_FZF_STEPS:-}" ]]; then
     input=$(cat)
     printf '%s\n' "$input" | sed $'s/\033\\[[0-9;]*m//g' >> "$STUB_LOG.fzf"
+    if [[ -n "${FAKE_FZF_LIVE:-}" ]]; then
+        # 像真的 fzf 一样，读完之后（load）或者按了 ctrl-r，在后台等更新，有了就换成新的列表
+        for arg in "$@"; do [[ "$arg" != "$FAKE_FZF_LIVE":*bg-transform:* ]] || live=$(bash -c "${arg#*bg-transform:}"); done
+        echo "后台做完：${live%%transform:*}" >> "$STUB_LOG.fzf"
+        if [[ "${live:-}" == *transform:* ]]; then
+            action=$(bash -c "${live#*transform:}")
+            { echo "换成新的列表：${action%%:*}"; bash -c "${action#*reload-sync:}" | sed $'s/\033\\[[0-9;]*m//g'; } >> "$STUB_LOG.fzf"
+        fi
+    fi
     echo x >> "$STUB_LOG.step"
     step=$(sed -n "$(wc -l < "$STUB_LOG.step")p" <<< "$FAKE_FZF_STEPS")
     [[ -n "$step" ]] || exit 130

@@ -1257,9 +1257,9 @@ ai_first_run() {
     [[ "$(ai_config_get '(.ai_setup_done == true) or (.ai_enabled == false) or ((.selected.provider // "") | IN("", "public") | not)')" == false ]] || return 0
     while true; do
         echo
-        echo -e "\033[35m╭─ $(ai_msg SETUP_TITLE)\033[0m"
+        echo -e "\033[35m╭─ $(ai_msg SETUP_TITLE)\n│\033[0m"
         while IFS= read -r line; do echo -e "\033[35m│\033[0m $line"; done < <(ai_msg SETUP_BODY)
-        printf '\033[35m╰─\033[0m %s' "$(ai_msg SETUP_ENABLE)"
+        printf '\033[35m│\n╰─\033[0m %s' "$(ai_msg SETUP_ENABLE)"
         read -r answer || { echo; return 0; }
         # 配置成功就是要启用，不再问一次；取消配置或输入了别的内容则重新询问，不能当成关闭
         case "${answer:-Y}" in
@@ -1288,7 +1288,7 @@ config_msg() {
             M_AUR) printf '%s' "AUR 地址" ;;
             AUR_HEADER) printf '%s' "AUR 地址 | Enter:选择 | Esc:返回" ;;
             AUR_OFFICIAL) printf '%s' "官方" ;;
-            AUR_MIRROR) printf '%s' "镜像" ;;
+            AUR_MIRROR) printf '%s' "默认，发布前审查软件包的镜像" ;;
             AUR_CUSTOM) printf '%s' "自定义地址……" ;;
             AUR_CUSTOM_TAG) printf '%s' "自定义" ;;
             AUR_ASK_URL) printf '%s' "AUR 地址：" ;;
@@ -1296,7 +1296,7 @@ config_msg() {
             AUR_CHECKING) printf '%s' "正在检查" ;;
             AUR_CHECK_FAIL) printf '%s' "错误：无法使用此地址，配置未更改。" ;;
             AUR_SAVED) printf '%s' "AUR 地址已更改为：" ;;
-            AUR_VAUR_NOTE) printf '%s' "使用 VAUR 时，安装 AUR 软件包不进行 AI 审查。" ;;
+            AUR_VAUR_NOTE) printf '%s' "来自 VAUR 的软件包已经过 AI 审查，安装时不再审查。" ;;
             AUR_ENV_OVERRIDE) printf '%s' "注意：环境变量 SHORIN_PAC_AUR_URL 优先于此设置：" ;;
             SHOW_AUR) printf '%s' "AUR 地址" ;;
             M_QUIT) printf '%s' "退出" ;;
@@ -1333,7 +1333,7 @@ config_msg() {
             M_AUR) printf '%s' "AUR address" ;;
             AUR_HEADER) printf '%s' "AUR address | Enter:select | Esc:back" ;;
             AUR_OFFICIAL) printf '%s' "official" ;;
-            AUR_MIRROR) printf '%s' "mirror" ;;
+            AUR_MIRROR) printf '%s' "default, a mirror that reviews packages before publishing" ;;
             AUR_CUSTOM) printf '%s' "Custom address..." ;;
             AUR_CUSTOM_TAG) printf '%s' "custom" ;;
             AUR_ASK_URL) printf '%s' "AUR address: " ;;
@@ -1341,7 +1341,7 @@ config_msg() {
             AUR_CHECKING) printf '%s' "Checking" ;;
             AUR_CHECK_FAIL) printf '%s' "Error: this address cannot be used. The settings were not changed." ;;
             AUR_SAVED) printf '%s' "AUR address changed to: " ;;
-            AUR_VAUR_NOTE) printf '%s' "With VAUR, AUR packages are installed without AI review." ;;
+            AUR_VAUR_NOTE) printf '%s' "Packages from VAUR have already been reviewed by AI and are not reviewed again." ;;
             AUR_ENV_OVERRIDE) printf '%s' "Note: the environment variable SHORIN_PAC_AUR_URL overrides this setting: " ;;
             SHOW_AUR) printf '%s' "AUR address" ;;
             M_QUIT) printf '%s' "Quit" ;;
@@ -1419,13 +1419,13 @@ config_toggle() {
 }
 
 # ------------------------------------------------------------------------------
-# AUR 地址：存在 config.json 的 aur_url 里，空或没有就是官方。lib/aur.sh 读它；
+# AUR 地址：存在 config.json 的 aur_url 里，没有就是 VAUR。lib/aur.sh 读它；
 # 环境变量 SHORIN_PAC_AUR_URL 优先。包列表、RPC、git 克隆都从这一个地址派生。
 # ------------------------------------------------------------------------------
 
 CONFIG_AUR_OFFICIAL="https://aur.archlinux.org"
 # 菜单里列出的已知镜像（都实现了 packages.gz、/rpc/v5 和 git 克隆）
-CONFIG_AUR_MIRRORS=("https://vaur.butterfly.so")
+CONFIG_AUR_VAUR="https://vaur.butterfly.so"
 
 config_aur_saved() {
     ai_config_get '.aur_url // empty'
@@ -1433,7 +1433,7 @@ config_aur_saved() {
 
 config_aur_current() {
     local url="${SHORIN_PAC_AUR_URL:-$(config_aur_saved)}"
-    url="${url:-$CONFIG_AUR_OFFICIAL}"
+    url="${url:-$CONFIG_AUR_VAUR}"
     printf '%s' "${url%/}"
 }
 
@@ -1447,45 +1447,41 @@ config_aur_check() {
 }
 
 config_aur_set() {
-    # config_aur_set URL|official：检查通过才保存；official / default / 空 恢复官方
+    # config_aur_set URL|vaur|official：检查通过才保存。official 也要存下来，才能和「没有选过」区分
     local url="${1:-}"
     case "$url" in
-        ""|official|default|off|reset) url="$CONFIG_AUR_OFFICIAL" ;;
+        official) url="$CONFIG_AUR_OFFICIAL" ;;
+        vaur|default) url="$CONFIG_AUR_VAUR" ;;
     esac
     url="${url%/}"
     if [[ ! "$url" =~ ^https?://[^[:space:]/]+(/[^[:space:]]*)?$ ]]; then
         echo "$(config_msg AUR_BAD_URL)" >&2
         return 1
     fi
-    if [[ "$url" == "$CONFIG_AUR_OFFICIAL" ]]; then
-        ai_config_update 'del(.aur_url)'
-    else
+    if [[ "$url" != "$CONFIG_AUR_OFFICIAL" ]]; then
         echo -e "\033[90m$(config_msg AUR_CHECKING) ${url} ...\033[0m"
         if ! config_aur_check "$url"; then
             echo -e "\033[31m$(config_msg AUR_CHECK_FAIL)\033[0m" >&2
             return 1
         fi
-        ai_config_update '.aur_url = $u' --arg u "$url"
     fi
+    ai_config_update '.aur_url = $u' --arg u "$url"
     # 换源后下次打开时重新下载列表
     rm -f -- "${AI_CACHE_DIR}"/aur_packages*.gz.txt
     echo -e "\033[32m$(config_msg AUR_SAVED)\033[0m$url"
-    [[ "$url" != https://vaur.butterfly.so ]] || echo -e "\033[90m$(config_msg AUR_VAUR_NOTE)\033[0m"
+    [[ "$url" != "$CONFIG_AUR_VAUR" ]] || echo -e "\033[90m$(config_msg AUR_VAUR_NOTE)\033[0m"
     if [[ -n "${SHORIN_PAC_AUR_URL:-}" ]]; then
         echo -e "\033[33m$(config_msg AUR_ENV_OVERRIDE)\033[0m$SHORIN_PAC_AUR_URL"
     fi
 }
 
 config_aur_menu() {
-    # fzf 里选：官方 / 已知镜像 / 自定义；当前的那项排第一
-    local current choice url m
+    # fzf 里选：VAUR / 官方 / 自定义；当前的那项排第一
+    local current choice url
     local -a rows=()
     current=$(config_aur_current)
-    rows+=("${CONFIG_AUR_OFFICIAL}	$(config_msg AUR_OFFICIAL)")
-    for m in "${CONFIG_AUR_MIRRORS[@]}"; do
-        rows+=("${m}	$(config_msg AUR_MIRROR)")
-    done
-    if [[ "$current" != "$CONFIG_AUR_OFFICIAL" ]] && ! printf '%s\n' "${CONFIG_AUR_MIRRORS[@]}" | grep -qxF -- "$current"; then
+    rows+=("${CONFIG_AUR_VAUR}	$(config_msg AUR_MIRROR)" "${CONFIG_AUR_OFFICIAL}	$(config_msg AUR_OFFICIAL)")
+    if [[ "$current" != "$CONFIG_AUR_VAUR" && "$current" != "$CONFIG_AUR_OFFICIAL" ]]; then
         rows+=("${current}	$(config_msg AUR_CUSTOM_TAG)")
     fi
     rows+=("custom	$(config_msg AUR_CUSTOM)")
@@ -1576,7 +1572,7 @@ config_help() {
   ai on|off                   启用或关闭 AI 功能
   tools on|off                允许或禁止 AI 在检测残留文件时使用工具
   miyu on|off                 启用或关闭从 LiteMiyu 和 Miyu 导入供应商
-  aur [地址|official]         查看或更改 AUR 地址
+  aur [地址|vaur|official]    查看或更改 AUR 地址
   show                        查看配置
   path                        显示配置文件路径
 EOF
@@ -1594,7 +1590,7 @@ Subcommands:
   ai on|off                   Enable or disable the AI features
   tools on|off                Allow or forbid tools when the AI detects leftover files
   miyu on|off                 Enable or disable importing providers from LiteMiyu and Miyu
-  aur [address|official]      Show or change the AUR address
+  aur [address|vaur|official] Show or change the AUR address
   show                        Show settings
   path                        Print the path of the configuration file
 EOF
