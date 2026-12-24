@@ -73,7 +73,9 @@ The list also shows the packages on the official AUR. The source of each package
 | `aur` `[Not reviewed]` | VAUR has not finished reviewing it | Downloaded from the official AUR and reviewed by the AI you choose |
 | `aur` `[Danger level 9]` | Rated unsafe by VAUR. The highest level is 10 | `pac` shows the reasons and continues only if you enter `y`, then downloads it from the official AUR and reviews it |
 
-The preview window shows why VAUR rated a package unsafe. When upgrading, `pac` does not upgrade unsafe packages and only shows a warning.
+The preview window shows why VAUR rated a package unsafe. Search for `Danger level` or `Not reviewed` to list the packages with that mark.
+
+When upgrading, `pac` does not upgrade unsafe packages and only shows a warning.
 
 If VAUR cannot be reached, `pac` shows a warning and uses the official AUR for everything in that run. Packages already rated unsafe are still treated as unsafe.
 
@@ -137,6 +139,8 @@ pacr firefox
 ```
 
 Press `Enter` to remove the selected packages, or `Alt+C` to remove them and clean up leftover files. Leftover files are the settings, caches and data that a package leaves in your home directory.
+
+If you use VAUR, installed AUR packages that it rated unsafe are marked with their danger level, and the preview window shows why. Search for `Danger level` to list them all.
 
 When cleaning up, `pacr` lists the files it found before removing anything, with high-confidence items already selected. Only after you confirm does it remove the packages and move the selected files to the trash.
 

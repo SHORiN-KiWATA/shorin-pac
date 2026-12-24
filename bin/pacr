@@ -16,8 +16,23 @@ export SHELL
 
 # --- 1. 隐藏的内部调用：用于双轨并行生成/刷新数据 ---
 if [[ "${1:-}" == "--generate-data" ]]; then
+    # 不带参数时输出列表，其余由 fzf 调用：
+    #   watch 分钟   在后台更新 VAUR 的不安全名单（和 pac 共用），标记有变化就让 fzf 换成新的列表
+    #   swap         换之前的最后一步，见下面
+    #   why 包名     预览最上面的危险等级和原因
+    CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/shorin-pac"
+    DANGER_FILE=/dev/null   # 没有使用 VAUR，或者还没有名单，就不标记
+    for AUR_LIB in "$SCRIPT_DIR/../lib/aur.sh" /usr/lib/shorin-pac/lib/aur.sh; do
+        [[ -r "$AUR_LIB" ]] || continue
+        # shellcheck source=/dev/null
+        source "$AUR_LIB"
+        if aur_is_vaur; then DANGER_FILE=$(aur_unsafe_file); fi
+        break
+    done
+
     AWK_CMD_PACMAN='
-        NR==FNR {
+        FILENAME == ARGV[1] { level[$1] = $2; next }
+        FILENAME == ARGV[2] {
             if (!($2 in repo)) { repo[$2] = $1 }
             next
         }
@@ -27,7 +42,10 @@ if [[ "${1:-}" == "--generate-data" ]]; then
             color = (pkg_name in repo) ? cb : cp
             printf "PKG:%s %s%s%s", pkg_name, color, rname, r
             for(i=length(rname); i<16; i++) printf " "
-            printf " %-35s %s\n", pkg_name, pkg_ver
+            if (rname == "aur" && pkg_name in level)
+                printf " %-35s %-24s %s%s%s\n", pkg_name, pkg_ver, red, sprintf(danger, level[pkg_name]), r
+            else
+                printf " %-35s %s\n", pkg_name, pkg_ver
         }
     '
     AWK_CMD_FLATPAK='
@@ -41,8 +59,39 @@ if [[ "${1:-}" == "--generate-data" ]]; then
             printf " %-35s %s\n", name, app_id
         }
     '
-    awk -v cb='\033[34m' -v cp='\033[35m' -v r='\033[0m' \
-        "$AWK_CMD_PACMAN" <(pacman --color=never -Sl 2>/dev/null || true) <(pacman --color=never -Q)
+    list_packages() {
+        local danger="$DANGER_FILE"
+        [[ -r "$danger" ]] || danger=/dev/null
+        awk -v cb='\033[34m' -v cp='\033[35m' -v red='\033[31m' -v r='\033[0m' -v danger="${PACR_TAG_DANGER:-[%s]}" \
+            "$AWK_CMD_PACMAN" "$danger" <(pacman --color=never -Sl 2>/dev/null || true) <(pacman --color=never -Q)
+    }
+    case "${2:-}" in
+        watch)
+            [[ "$DANGER_FILE" != /dev/null ]] || exit 0
+            BEFORE=$(list_packages | cksum)
+            mkdir -p "$CACHE_DIR"
+            aur_unsafe_update "$3"
+            [[ "$(list_packages | cksum)" == "$BEFORE" ]] || printf 'transform:%q --generate-data swap' "$SCRIPT_PATH"
+            exit 0
+            ;;
+        swap)
+            # 光标移开过第一行时跟着原来的包走；跟踪时 fzf 会停一下、丢掉输入，所以打字时不用
+            (( ${FZF_POS:-1} <= 1 )) || printf 'track-current+'
+            printf 'reload-sync:%q --generate-data' "$SCRIPT_PATH"
+            exit 0
+            ;;
+        why)
+            # 等级来自名单，马上就有；原因要问 VAUR，同一次运行里问过的直接用
+            # shellcheck disable=SC2059
+            printf "\033[31m${PACR_VAUR_UNSAFE:-%s}\033[0m\n" "$(aur_known_danger "$3")"
+            WHY_FILE="${PACR_TMP:-/nonexistent}/why-$3.json"
+            if [[ ! -s "$WHY_FILE" ]]; then { aur_vaur_status "$3" > "$WHY_FILE"; } 2>/dev/null || true; fi
+            jq -r '.[] | select(.Status == "unsafe") | .Findings[]? | "\u001b[31m- \(.)\u001b[0m"' "$WHY_FILE" 2>/dev/null || true
+            echo
+            exit 0
+            ;;
+    esac
+    list_packages
     if command -v flatpak >/dev/null 2>&1; then
         flatpak list --app --columns=application,origin,name 2>/dev/null | \
         awk -v cc='\033[36m' -v r='\033[0m' "$AWK_CMD_FLATPAK" || true
@@ -105,6 +154,8 @@ if [[ "$IS_CHINESE_LOCALE" == true ]]; then
     MSG[HEADER_SCAN]="Tab:多选 | Enter:检测残留 | Ctrl+R:刷新 | Esc:退出"
     MSG[SOURCE_SEP]="、"
     MSG[HEADER]="Tab:多选 | Enter:卸载 | Alt+C:卸载并清理残留 | Ctrl+R:刷新 | Esc:退出"
+    MSG[TAG_DANGER]="[危险等级 %s]"
+    MSG[VAUR_UNSAFE]="VAUR 判定此软件包不安全，危险等级 %s（最高 10）。"
     MSG[CLEAN_ASK_TITLE]="残留检测"
     MSG[CLEAN_ASK_BODY]="将卸载：%s"
     MSG[CLEAN_ASK_HINT]="查找主目录中的残留文件，卸载后移入回收站。"
@@ -163,6 +214,8 @@ else
     MSG[HEADER_SCAN]="Tab:select | Enter:detect leftovers | Ctrl+R:refresh | Esc:quit"
     MSG[SOURCE_SEP]=", "
     MSG[HEADER]="Tab:select | Enter:remove | Alt+C:remove and clean up | Ctrl+R:refresh | Esc:quit"
+    MSG[TAG_DANGER]="[Danger level %s]"
+    MSG[VAUR_UNSAFE]="VAUR rated this package unsafe, danger level %s (out of 10)."
     MSG[CLEAN_ASK_TITLE]="Leftover detection"
     MSG[CLEAN_ASK_BODY]="Removing: %s"
     MSG[CLEAN_ASK_HINT]="Selected files are moved to the trash after removal."
@@ -775,7 +828,8 @@ leftover_scan() {
 PREVIEW_CMD="
 line={}
 if [[ \"\$line\" == PKG:* ]]; then
-    pkg=\$(echo \"\$line\" | awk '{print \$3}')
+    read -r _ _ pkg _ danger <<< \"\$line\"
+    [[ -z \"\$danger\" ]] || timeout 5 $(printf '%q' "$SCRIPT_PATH") --generate-data why \"\$pkg\"
     pacman -Qi \"\$pkg\"
 elif [[ \"\$line\" == FLTK:* ]]; then
     appid=\$(echo \"\$line\" | awk '{print \$NF}')
@@ -793,8 +847,12 @@ fi
 # 刷新之后，选中的和光标下的还是原来的包（靠隐藏的第一栏识别）。旧版 fzf 没有 --id-nth，只能重新选
 FZF_RELOAD=(--bind "ctrl-r:reload(\"$SCRIPT_PATH\" --generate-data)")
 if [[ "$(fzf --help 2>/dev/null)" == *--id-nth* ]]; then
-    FZF_RELOAD=(--id-nth=1 --bind "ctrl-r:track-current+reload-sync(\"$SCRIPT_PATH\" --generate-data)")
+    FZF_WATCH="bg-transform:$(printf '%q' "$SCRIPT_PATH") --generate-data watch"
+    FZF_RELOAD=(--id-nth=1
+        --bind "load:unbind(load)+$FZF_WATCH 60"
+        --bind "ctrl-r:track-current+reload-sync(\"$SCRIPT_PATH\" --generate-data)+$FZF_WATCH 1")
 fi
+export PACR_TAG_DANGER="${MSG[TAG_DANGER]}" PACR_VAUR_UNSAFE="${MSG[VAUR_UNSAFE]}" PACR_TMP="$TMP_DIR"   # 给 --generate-data 用
 
 set +e
 fzf --multi --ansi \
