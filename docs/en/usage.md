@@ -71,7 +71,7 @@ The list also shows the packages on the official AUR. The source of each package
 |---|---|---|
 | `vaur` | Already reviewed by VAUR | Downloaded from VAUR and not reviewed again. `pac` asks once before building |
 | `aur` `[Not reviewed]` | VAUR has not finished reviewing it | Downloaded from the official AUR and reviewed by the AI you choose |
-| `aur` `[Danger level 9]` | Rated unsafe by VAUR. The highest level is 10 | `pac` shows the reasons and continues only if you enter `y`, then downloads it from the official AUR and reviews it |
+| `aur` `[Danger level 9]` | Rated unsafe by VAUR. The highest level is 10 | `pac` shows the reasons and installs it only if you enter `y`. Downloaded from the official AUR and not reviewed again |
 
 The preview window shows why VAUR rated a package unsafe. Search for `Danger level` or `Not reviewed` to list the packages with that mark.
 
@@ -79,7 +79,7 @@ When upgrading, `pac` does not upgrade unsafe packages and only shows a warning.
 
 If VAUR cannot be reached, `pac` shows a warning and uses the official AUR for everything in that run. Packages already rated unsafe are still treated as unsafe.
 
-If you still want your own AI to review packages from VAUR, use `--check` or `--ai <provider>`.
+If you still want your own AI to review packages that come from VAUR or that it rated unsafe, use `--check` or `--ai <provider>`.
 
 ### Changing the AUR address
 
@@ -115,7 +115,7 @@ After you select AUR packages, `pac` goes through these steps:
 
 2. Review
 
-    Review the packages from the official AUR with AI, including dependencies. Packages from VAUR have already been reviewed, so `pac` only asks once before building them. Packages rated medium or high risk, or whose review failed, are shown one by one, and are installed only if you enter `y`. Low-risk packages are shown together and are installed by default; enter `s` to choose them one by one.
+    Review the packages from the official AUR with AI, including dependencies. Packages from VAUR have already been reviewed, so `pac` only asks once before building them. For packages rated unsafe by VAUR, `pac` shows the reasons and installs them only if you enter `y`, without another review. Packages rated medium or high risk, or whose review failed, are shown one by one, and are installed only if you enter `y`. Low-risk packages are shown together and are installed by default; enter `s` to choose them one by one.
 
     If you choose not to review, `pac` asks once more before building; enter `v` to view the build files.
 

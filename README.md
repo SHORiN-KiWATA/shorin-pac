@@ -8,7 +8,7 @@ shorin-pac 是 Arch Linux 上的终端 TUI 软件包管理工具，提供两个�
 
 `pac` 可以独立构建 AUR 软件包，不依赖 paru 或 yay，也支持 `-S`、`-Syu`、`-Ss` 等 pacman 的选项。`pacr` 可以使用 AI 找出软件包留在主目录里的残留文件。
 
-由于 AUR 软件包由用户上传，可能存在安全风险，`pac` 默认从 [VAUR](https://vaur.butterfly.so) 下载 AUR 软件包。VAUR 是第三方镜像，会在发布之前使用 AI 审查软件包。VAUR 没有的软件包从官方 AUR 下载，并在安装前使用你选择的 AI 审查。如果不想使用 VAUR，运行 `pac config aur official` 改用官方 AUR；如果不需要 AI 功能，也可以关闭。
+由于 AUR 软件包由用户上传，可能存在安全风险，`pac` 默认从 [VAUR](https://vaur.butterfly.so) 下载 AUR 软件包。VAUR 是第三方镜像，会在发布之前使用 AI 审查软件包。VAUR 尚未审查的软件包从官方 AUR 下载，并在安装前使用你选择的 AI 审查；被判定为不安全的会显示原因，由你决定是否安装。如果不想使用 VAUR，运行 `pac config aur official` 改用官方 AUR；如果不需要 AI 功能，也可以关闭。
 
 ## 预览图片
 

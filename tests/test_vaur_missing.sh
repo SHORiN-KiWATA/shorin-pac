@@ -30,9 +30,14 @@ reset; out=$(run -a '是否仍要安装' '' -- "$PAC" -S sptest-evil)
 has "不安全：显示等级" "$out" "✘ 危险等级 9 sptest-evil"
 has "不安全：显示原因" "$out" "- 第二个原因"
 is "不安全：默认不安装，也不审查" "$(asked):$(built)" "$before:"
-reset; out=$(run -a '是否仍要安装' y -a '是否审查？' y -a '是否仍要安装' y -- "$PAC" -S sptest-evil)
-is "不安全：同意之后仍然审查" "$(( $(asked) > before )):$(built)" "1:sptest-evil"
+reset; out=$(run -a '是否仍要安装' y -- "$PAC" -S sptest-evil)
+is "不安全：同意之后直接安装，不再审查" "$(asked):$(built)" "$before:sptest-evil"
+hasnt "不安全：同意之后不再询问审查" "$out" "是否审查？"
 has "从官方 AUR 下载" "$out" "git clone https://aur.archlinux.org/sptest-evil.git"
+reset; out=$(run -a '是否仍要安装' y -a '是否审查？' y -a '是否仍要安装' n -- "$PAC" -S --ai mock sptest-evil)
+is "不安全：使用 --ai 时仍然审查" "$(( $(asked) > before )):$(built)" "1:"
+reset; out=$(run -a '是否仍要安装 sptest-riskylib' y -a '是否审查？' y -a '是否安装' y -a '是否构建并安装' y -- "$PAC" -S sptest-riskyapp)
+is "依赖不安全：同意之后只审查其余未审查的" "$(( $(asked) - before )):$(built)" "1:sptest-lib2 sptest-riskylib"
 reset; "$PAC" -S --noconfirm sptest-evil > /dev/null 2>&1 < /dev/null; is "不安全：--noconfirm 不安装" "$(built)" ""
 reset; yes 2> /dev/null | "$PAC" -S sptest-evil > /dev/null 2>&1; is "不安全：yes | pac 不算同意" "$(built)" ""
 reset; out=$(run -a '是否仍要安装 sptest-riskylib' n -- "$PAC" -S sptest-riskyapp)
@@ -81,6 +86,8 @@ has "连不上时，判过不安全的仍然不升级" "$out" "警告：sptest-e
 hasnt "连不上时，判过不安全的不构建" "$(built)" "sptest-evil"
 reset; out=$(run -a '是否仍要安装' '' -- "$PAC" -S sptest-evil)
 is "连不上时，判过不安全的默认不安装" "$(asked):$(built)" "$before:"
+reset; out=$(run -a '是否仍要安装' y -- "$PAC" -S sptest-evil)
+is "连不上时，同意之后也不再审查" "$(asked):$(built)" "$before:sptest-evil"
 has "连不上时，预览仍然写明不安全" "$("$PAC" --aur-info sptest-evil /nonexistent)" "危险等级 9"
 has "连不上时，-Ss 仍然标出不安全" "$("$PAC" -Ss --aur sptest-evil 2>/dev/null)" "[危险等级 9]"
 reset; out=$(run -a '是否审查？' y -a '是否安装' y -- "$PAC" -S sptest-clean)

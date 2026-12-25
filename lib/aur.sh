@@ -17,7 +17,7 @@
 #
 # VAUR 只收录审查过的包，所以用它时每个包各有来源（JSON 里的 Source、AUR_BASE_SOURCE）：
 #   vaur  VAUR 有的，从 VAUR 下载，不再用 AI 审查；
-#   aur   VAUR 没有、官方 AUR 有的，从官方 AUR 下载。先问 VAUR 原因：判为不安全的要用户明确同意，
+#   aur   VAUR 没有、官方 AUR 有的，从官方 AUR 下载。先问 VAUR 原因：判为不安全的要用户明确同意，同意后不再审查；
 #         其余是还没审查完的，照常用 AI 审查。
 # VAUR 连不上时，这一次全部用官方 AUR；上次取到的不安全名单仍然有效。
 AUR_OFFICIAL_URL="https://aur.archlinux.org"

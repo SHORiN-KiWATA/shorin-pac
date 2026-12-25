@@ -1802,7 +1802,8 @@ aur_confirm_unsafe() {
 
 aur_review_plan() {
     # 决定每个 pkgbase 装不装，写进 AUR_DECISION。
-    # 用 VAUR 时分三步：先问它判为不安全的，再审查它没有的，最后统一确认它有的；用别的地址时全部要审查。
+    # 用 VAUR 时分三步：先问它判为不安全的，再审查它还没审查完的，最后统一确认它有的；用别的地址时全部要审查。
+    # 不安全的看过原因、同意安装之后不再审查，用 --check 或 --ai 明确要求时除外。
     # bases 倒着走构建顺序：你选的包在前，它们的 AUR 依赖在后。
     local i base names=""
     local -a bases=() review=() ready=()
@@ -1814,6 +1815,7 @@ aur_review_plan() {
 
     for base in "${bases[@]}"; do
         [[ "${AUR_DECISION[$base]}" != skip ]] || continue
+        [[ -z "${AUR_BASE_DANGER[$base]:-}" || "$CHECK_ONLY" == true || -n "$AI_SPEC$AI_MODEL_OVERRIDE" ]] || continue
         if [[ "$VAUR_TRUST" == true && "${AUR_BASE_SOURCE[$base]}" == vaur ]]; then ready+=("$base"); else review+=("$base"); fi
     done
     if (( ${#review[@]} )); then
