@@ -14,6 +14,7 @@ cat > "$WORK/bin/pacman" <<'SH'
 case "$*" in
     "--color=never -Sl") echo "core sptest-riskylib 1.0-1" ;;
     "--color=never -Q") printf '%s 1.0-1\n' sptest-clean sptest-evil sptest-new sptest-riskylib ;;
+    "-Qi sptest-"*) echo "Description : test" ;;
     *) exec /usr/bin/pacman "$@" ;;
 esac
 SH
@@ -50,3 +51,10 @@ is "问过的不再问" "$(FAKE_STATUS_DOWN=1 preview sptest-evil)" "等级 9|- 
 rm -f "$STUB_LOG.step"; : > "$STUB_LOG"
 FAKE_FZF_STEPS='sptest-evil' "$PACR" --no-clean > /dev/null 2>&1 < /dev/null
 is "选中有标记的软件包时，卸载的名称正确" "$(cat "$STUB_LOG")" "sudo pacman -Rns sptest-evil"
+
+# --- 残留检测 ---
+for i in {1..300}; do mkdir -p "$XDG_CONFIG_HOME/sptest-evil-leftover-$i"; done
+rm -f "$STUB_LOG.step"; : > "$STUB_LOG.fzf"
+out=$(FAKE_FZF_STEPS='sptest-evil' "$PACR" --scan --no-ai 2>&1 < /dev/null); rc=$?
+is "候选很多时不会中途退出" "$rc" 0
+has "候选很多时只保留前 80 项" "$(plain <<< "$out")" "候选：80 项"

@@ -560,6 +560,7 @@ enumerate_candidates() {
 
 score_candidates() {
     # 给候选打分并按分数排序，截断到 MAX_CANDIDATES；输出 NDJSON 到 $CAND_FILE
+    # 截断在 jq 里做：用 head 的话它提前退出，jq 收到 SIGPIPE，pipefail 下整个脚本会静默退出
     local sorted="${CAND_FILE}.sorted"
     jq -c --argjson toks "$(printf '%s\n' "${TOKENS[@]}" | jq -R . | jq -s .)" '
         . as $c
@@ -569,7 +570,7 @@ score_candidates() {
            elif ($c.location == ".cache" or $c.location == ".local/state") then 10
            elif ($c.location == "home") then 5 else 0 end) as $loc_score
         | . + {score: ($name_score + $loc_score)}
-    ' "$CAND_FILE" | jq -s -c 'sort_by(-.score) | .[]' | head -n "$MAX_CANDIDATES" > "$sorted"
+    ' "$CAND_FILE" | jq -s -c --argjson max "$MAX_CANDIDATES" 'sort_by(-.score) | .[:$max][]' > "$sorted"
     mv -f "$sorted" "$CAND_FILE"
 }
 
