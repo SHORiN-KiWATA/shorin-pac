@@ -73,7 +73,7 @@ pac config miyu off
 
 ## Review results
 
-The AI only looks for problems, and must quote the original text from the files. `pac` calculates the risk level with fixed rules. If the quoted text does not exist in the files, malicious behavior is downgraded to suspicious content, and other problems do not count towards the risk level.
+The AI only looks for problems, and must quote the original text from the files. `pac` calculates the risk level with fixed rules. If the quoted text does not exist in the files, malicious behavior is downgraded to suspicious content, and other problems do not count towards the risk level. If the AI gives a category that is not in the rules but the quote is real, it counts as suspicious content.
 
 | Category | Examples | Ordinary packages | New packages, or a recent change of committer |
 |---|---|---|---|
@@ -81,7 +81,7 @@ The AI only looks for problems, and must quote the original text from the files.
 | Suspicious content | Imitating other software, download addresses that do not match upstream, a download address changed in the latest update, text that tries to talk the AI into passing the review | One kind is medium risk, two or more kinds are high risk | High risk |
 | Cannot be fully reviewed | Prebuilt programs, weak integrity checks | Low risk | Medium risk |
 | Cannot be fully reviewed | Dependencies downloaded during the build without a pinned version | Medium risk, or low risk for mature packages | Medium risk |
-| Cannot be fully reviewed | Bundled files that are too large | Medium risk | Medium risk |
+| Cannot be fully reviewed | Bundled files that are too large or binary | Medium risk | Medium risk |
 
 Terms used in the table:
 
@@ -91,7 +91,9 @@ Terms used in the table:
 
 > An AI review cannot guarantee that a package is safe. For packages you don't know, it is a good idea to look through the build files yourself.
 
-`PKGBUILD`, `.SRCINFO` and `.install` must be reviewed in full; if one is larger than 128 KB, the review fails. For other files larger than 128 KB, only the first and last 16 KB are reviewed, and the report says so.
+`PKGBUILD`, `.SRCINFO` and `.install` must be reviewed in full; if one is larger than 128 KB or is a binary file, the review fails. For other files larger than 128 KB, only the first and last 16 KB are reviewed, and the report says so.
+
+If a text file contains a few unreadable bytes, they are shown as `�` and the rest is reviewed as usual. The content of binary files is not sent to the AI, and the report says so. For PNG, JPEG, WebP, GIF and ICO images, only the name, format and size are sent, and they do not affect the risk level. Whether a file is an image is decided by its content, not its extension.
 
 ## Leftover detection
 
