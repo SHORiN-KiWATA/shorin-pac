@@ -341,12 +341,13 @@ aur_srcinfo() {
     # aur_srcinfo FILE PKGNAME KEY... → 每行一个值。
     # 包名段里只要写了某个 key（哪怕是空值），就整体替换 pkgbase 段里的同名 key，
     # 和 makepkg 的规则一致；PKGNAME 为空时只取 pkgbase 段。
-    awk -v want="$2" -v keys="${*:3}" '
+    LC_ALL=C awk -v want="$2" -v keys="${*:3}" '
         BEGIN { n = split(keys, ks, " "); for (i = 1; i <= n; i++) wanted[ks[i]] = 1 }
         {
             line = $0
             sub(/^[ \t]+/, "", line)
             sub(/[ \t\r]+$/, "", line)
+            gsub(/[\001-\010\013-\037\177]|\302[\200-\237]/, "", line)   # 这些值会显示在终端里，去掉控制字符
             if (line == "" || line ~ /^#/) next
             eq = index(line, " = ")
             if (eq) { k = substr(line, 1, eq - 1); v = substr(line, eq + 3) }

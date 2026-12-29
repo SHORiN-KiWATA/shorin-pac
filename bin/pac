@@ -1191,8 +1191,8 @@ build_review_dossier() {
     done
 
     if (( ${#partial[@]} )); then
-        printf '%s\n' "${partial[@]}" | jq -R . |
-            jq -c --slurpfile checks "${dossier_file}.checks" -s '$checks[0] + {partial_files: .}' \
+        # 文件名里可能有换行，所以按参数传，不按行读
+        jq -c '. + {partial_files: $ARGS.positional}' "${dossier_file}.checks" --args -- "${partial[@]}" \
             > "${dossier_file}.checks.new" || return 1
         mv -f "${dossier_file}.checks.new" "${dossier_file}.checks"
     fi
@@ -1241,16 +1241,21 @@ review_mark_bad_bytes() {
 }
 
 review_image_kind() {
-    # review_image_kind FILE SIZE：内容确实是图片时输出格式，否则返回 1。扩展名不算数；
-    # 除了开头还核对结尾或记录的长度，图片后面接了别的内容就不算图片。
+    # review_image_kind FILE SIZE：开头和结尾（或记录的长度）都符合图片格式时输出格式，否则返回 1。
+    # 扩展名不算数，图片后面接了别的内容也不算。中间的内容不检查：有心人能做出同时是脚本的图片，
+    # 所以提示词要求把执行或解码这类文件的做法报成恶意。
     local size="$2" head tail count i end=0 last=0
     head=$(head -c 32 -- "$1" | od -An -v -tx1 | tr -d ' \n')
-    tail=$(tail -c 12 -- "$1" | od -An -v -tx1 | tr -d ' \n')
+    tail=$(tail -c 64 -- "$1" | od -An -v -tx1 | tr -d ' \n')
     case "$head:$tail" in
-        89504e470d0a1a0a0000000d49484452*:0000000049454e44ae426082) echo png ;;
+        89504e470d0a1a0a0000000d49484452*:*0000000049454e44ae426082) echo png ;;
         ffd8ff*:*ffd9) echo jpeg ;;
         # 第 13 个字节在 GIF 里总是 0；开头像 GIF 的脚本在这里不会是空字节
         47494638[3][79]61????????????00*:*3b) echo gif ;;
+        # 有的 GIF 结尾后面补了几个空字节
+        47494638[3][79]61????????????00*:*3b00*)
+            [[ "${tail##*3b}" =~ ^(00)+$ ]] || return 1
+            echo gif ;;
         52494646????????57454250*)
             (( size == 16#${head:14:2}${head:12:2}${head:10:2}${head:8:2} + 8 )) || return 1
             echo webp ;;
@@ -1274,7 +1279,7 @@ review_is_pdf() {
     local at index
     [[ "$(head -c 5 -- "$1" | tr -d '\000')" == %PDF- ]] || return 1
     at=$(tail -c 64 -- "$1" | tr '\000\r\n' '?  ' | sed -nE 's/.*startxref +([0-9]{1,9}) +%%EOF *$/\1/p')
-    [[ -n "$at" ]] && (( 10#$at < $2 )) || return 1
+    [[ "$at" =~ ^[0-9]+$ ]] && (( 10#$at < $2 )) || return 1
     # head 先退出时 tail 会收到 SIGPIPE，在 pipefail 下不能当成失败
     index=$({ tail -c "+$((10#$at + 1))" -- "$1" 2>/dev/null || true; } | head -c 32 | tr '\000\r\n' '?  ')
     [[ "$index" =~ ^\ *(xref|[0-9]+\ +[0-9]+\ +obj) ]]
@@ -1354,12 +1359,17 @@ REVIEW_JQ_CHECK='(.intent | type == "string") and (.findings | type == "array")
 # 这套规则与 A/B 测试里冻结的版本一致（除了控制字符清理、定级理由改成键名），改动前请重跑评测。
 #   证据核实：引用的那一行在原文里存在，或它引用的所有 URL 主机都在原文里出现过，才算数；
 #            找不到出处的“恶意”信号降为可疑，其余直接不计。
-#   类别对照：不分大小写和分隔符，名称前后多了别的字也认；认不出来的类别按可疑算，不会漏掉。
+#   类别对照：不分大小写和分隔符。名称前后多了别的字时，恶意和可疑的照样认；hygiene 的只在多出来的
+#            是编号和无关紧要的词时才认，否则和认不出来的类别一样按可疑算。
 #   malicious 任一条 → 高；suspicious 按类别计数：≥2 → 高，1 条且信任背景弱 → 高，1 条 → 中；
 #   hygiene 且信任背景弱 → 中；有文件没看全（太大或是二进制） → 中；构建期拉取未锁定依赖且信任背景不强 → 中；其余 → 低。
 REVIEW_SCORE_JQ='
 def clean: if type == "string" then gsub("\\p{Cc}+"; " ") else . end;
-def norm: gsub("\ufffd"; "") | gsub("\\s+"; " ") | ltrimstr(" ") | rtrimstr(" ");
+# 送审的文件可能有几万行，gsub 的耗时按平方增长，所以用 split 和 join
+def norm: split("\ufffd") | join("")
+  | reduce ("\t\n\u000b\f\r\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+            | split("")[]) as $w (.; split($w) | join(" "))
+  | split(" ") | map(select(. != "")) | join(" ");
 def hosts: [ scan("://([A-Za-z0-9.-]+)") | .[0] | ascii_downcase ] | unique;
 def plain: gsub("[\\s\\p{P}\\p{S}]+"; "") | ascii_downcase;
 def tiers: {
@@ -1368,7 +1378,11 @@ def tiers: {
   suspicious: ["impersonation","upstream_mismatch","srcinfo_mismatch","suspicious_host",
           "risky_recent_change","reviewer_manipulation","hidden_logic"],
   hygiene: ["binary_repack","unpinned_build_fetch","weak_integrity","system_change","partial_review"]};
-def known($names): plain as $c | first($names[] | select(.plain as $p | $c | contains($p))) // null;
+# 整个类别只由 hygiene 名称、编号和这些词组成
+def only_hygiene($names): length <= 200 and test("^([0-9]|" + ([$names[] | select(.tier == "hygiene") | .plain] | join("|"))
+  + "|hygiene|category|type|level|finding|issue|signal|warning|note|info|informational|package|minor|low|risk|common|normal|and|or|the|s|es|ing|aged?|aging)+$");
+def known($names): plain as $c | ($c | only_hygiene($names)) as $only
+  | first($names[] | select((.tier != "hygiene" or $only) and (.plain as $p | $c | contains($p)))) // null;
 def nothing: plain | test("^(|none|null|nil|na|info(rmation|rmational)?|ok|safe|clean|benign|normal|nothing(found|suspicious|malicious)*|(no|not|none)(applicable|(suspicious|malicious|security|known)*(finding|issue|risk|problem|threat|concern|signal|category|content|behaviou?r|activity|code)?s?(found|detected)?)|无|没有|正常|安全|(无|没有|未发现|未见)(可疑|恶意|安全)?(内容|行为|问题|风险|异常|发现)?)$");
 
 [ tiers | to_entries[] | .key as $t | .value[] | {tier: $t, category: ., plain: plain} ] as $names
@@ -1377,17 +1391,18 @@ def nothing: plain | test("^(|none|null|nil|na|info(rmation|rmational)?|ok|safe|
      $dos.aur_git_history ] | map(norm) | join("\n")) as $corpus
 | ($corpus | ascii_downcase) as $lc
 | ($checks.srcinfo_extra_hosts // []) as $extra
+| ("^(no|not|none)(" + ($names | map(.plain) | join("|")) + ")(found|detected)?$") as $negated
 | [ ($in.findings[]
      | (.category | plain) as $c | (.category | known($names)) as $known
      # 没有引用原文，类别又是 none、info 或者“没有某类问题”，就是什么都没发现
      | select((.evidence // "" | nothing | not)
-              or ((.category | nothing) or ($known != null and ($c | test("^(no|not|none)" + $known.plain))) | not))
+              or ((.category | nothing) or ($c | test($negated)) | not))
      | . + {origin: "model", tier: ($known.tier // "suspicious"), category: ($known.category // $c)}),
     (if ($extra | length) > 0 then
        {category: "srcinfo_mismatch", tier: "suspicious", origin: "pac", evidence: ($extra | join(", ")),
         summary: ($srcinfo_msg | sub("%s"; $extra | join(", ")))} else empty end),
     (($checks.partial_files // [])[] |
-       {category: "partial_review", tier: "hygiene", origin: "pac", evidence: "", summary: .}) ]
+       {category: "partial_review", tier: "hygiene", origin: "pac", evidence: "", summary: clean}) ]
 | map(
     ((.evidence // "") | norm) as $ev
     | ($ev | hosts) as $h

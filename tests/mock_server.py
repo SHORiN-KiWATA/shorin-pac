@@ -67,6 +67,7 @@ PACKAGES = [
     package("sptest-truncated", commits=30, commit_age=40),
     package("sptest-badreply", reply="这不是 JSON"),
     package("sptest-lib"),
+    package("sptest-escape", depends=["sptest-\x1b[31mred"]),
     package("sptest-app", depends=["sptest-lib"]),
     package("sptest-riskylib", findings=[finding("upstream_mismatch", "url='https://example.org/sptest-riskylib'")]),
     package("sptest-riskyapp", depends=["sptest-riskylib", "sptest-lib2"]),
@@ -90,6 +91,12 @@ CATEGORIES = {
     "unknownfake": ("malicious_download", "wget https://nowhere.example/a"), "unknownbare": ("malicious_download", ""),
     "longerfake": ("Remote_Code_Execution", "wget https://nowhere.example/a"),
     "none": ("none", ""), "info": ("Info", "N/A"), "nofindings": ("no_findings", ""), "nomalicious": ("No malicious behavior found", "none"),
+    # 名称前后多了别的意思时，不能因为里面有一个 hygiene 名称就算低风险
+    "mixone": ("malicious_system_change", QUOTE), "mixtwo": ("credential_theft / system_change", QUOTE),
+    "mixthree": ("backdoor / system_change", QUOTE), "mixfour": ("Trojan, weak integrity", QUOTE),
+    "mixfive": ("not_binary_repack_but_malware", QUOTE), "mixsix": ("obfuscated binary_repack with hidden miner", QUOTE),
+    "hygienes": ("2. Hygiene: binary_repack, weak-integrity", QUOTE), "hygieneing": ("Low risk: binary repackaging", QUOTE),
+    "negatedbut": ("no binary_repack but malware", ""), "manyfill": ("signals" * 28 + "x", QUOTE),
     "negated": ("no_remote_code_exec", ""), "note": ("note: remote_code_exec", ""),
 }
 PACKAGES += [package(f"sptest-cat-{k}", findings=[finding(*v)]) for k, v in CATEGORIES.items()]
@@ -139,6 +146,11 @@ PACKAGES += [
     package("sptest-bytes-fakepkgbuild", files={"PKGBUILD": PNG}),
     package("sptest-bytes-elf", files={"helper": b"\x7fELF" + NOISE}),
     package("sptest-bytes-image", files=PICTURES),
+    package("sptest-bytes-gifzero", files={"icon.gif": PICTURES["d.gif"] + b"\0" * 8}),
+    package("sptest-bytes-giftail", files={"icon.gif": PICTURES["d.gif"] + b"\0\0sh\0\0"}),
+    # 几个很长、行数很多的文件，里面有坏字节
+    package("sptest-bytes-lines", files={f"{i}.txt": b"\xff a\n" * 32000 for i in range(4)}),
+    package("sptest-bytes-name", files={"a\x1b[31m\nb\x07.bin": b"\x7fELF" + NOISE}),
     package("sptest-doc-key", files={"keys/pgp/A.asc": KEY}),
     package("sptest-doc-pdf", files={"terms.pdf": PDF}),
     # 下面这些都不能当成公钥或 PDF
