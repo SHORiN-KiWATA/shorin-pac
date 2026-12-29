@@ -93,7 +93,7 @@ Terms used in the table:
 
 `PKGBUILD`, `.SRCINFO` and `.install` must be reviewed in full; if one is larger than 128 KB or is a binary file, the review fails. For other files larger than 128 KB, only the first and last 16 KB are reviewed, and the report says so.
 
-If a text file contains a few unreadable bytes, they are shown as `�` and the rest is reviewed as usual. The content of binary files is not sent to the AI, and the report says so. For PNG, JPEG, WebP, GIF and ICO images, only the name, format and size are sent, and they do not affect the risk level. Whether a file is an image is decided by its content, not its extension.
+If a text file contains a few unreadable bytes, they are shown as `�` and the rest is reviewed as usual. The content of binary files is not sent to the AI, and the report says so. For PNG, JPEG, WebP, GIF and ICO images, PDF documents, and OpenPGP public keys in `keys/pgp/`, only the name, format and size are sent, and they do not affect the risk level. The file type is decided by the content, not the extension.
 
 ## Leftover detection
 

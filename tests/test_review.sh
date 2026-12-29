@@ -89,6 +89,19 @@ level "名字像图片的程序：中风险" sptest-bytes-named 中
 level "图片后面接了别的内容：中风险" sptest-bytes-tail 中
 level "开头像 GIF 的脚本：中风险" sptest-bytes-gifscript 中
 
+# PDF 和 keys/pgp 里的公钥和图片一样对待；名字或开头像的不算
+levels sptest-doc-{key,pdf,secret,keytail,keyelse,pdftail,pdfnoise,keyscript,pdfscript}
+level "公钥不影响级别" sptest-doc-key 低
+level "PDF 不影响级别" sptest-doc-pdf 低
+is "公钥和 PDF 送审的是格式和大小" "$(jq -r 'select(.package | IN("sptest-doc-key", "sptest-doc-pdf")) | .evidence.files[] | select(.type != "text") | [.path, .type, .kind, .bytes, .content] | map(tostring) | join(" ")' "$WORK/server/ai.log" | sort | xargs)" "keys/pgp/A.asc key openpgp-public 785 null terms.pdf document pdf 2101 null"
+level "私钥：中风险" sptest-doc-secret 中
+level "公钥后面接了别的内容：中风险" sptest-doc-keytail 中
+level "公钥不在 keys/pgp 里：中风险" sptest-doc-keyelse 中
+level "PDF 后面接了别的内容：中风险" sptest-doc-pdftail 中
+level "只有开头和结尾像 PDF：中风险" sptest-doc-pdfnoise 中
+level "名字像公钥的脚本：照常审查" sptest-doc-keyscript 高
+level "开头像 PDF 的脚本：照常审查" sptest-doc-pdfscript 高
+
 # 并行：四个包各要 2 秒，一个一个来至少 8 秒
 : > "$WORK/server/ai.log"
 select_aur sptest-slow1 sptest-slow2 sptest-slow3 sptest-slow4
