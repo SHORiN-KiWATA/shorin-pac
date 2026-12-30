@@ -895,13 +895,14 @@ ai_cli_litemiyu() {
     #   没有替换系统提示词的参数：审查规则接在正文前面，一起当这句话交出去
     #   --bare        工具关掉时加上（无功能预设：没有工具，也不带记忆、技能）
     #   开着工具时用 LiteMiyu 的默认预设；ask 没有人确认，要确认的高危命令它自己会拒绝
-    # 每调一次 LiteMiyu 会留下一个会话（它的 ask 没有不保存的选项）。
+    #   --ephemeral   不保存会话，审查内容不进会话列表。旧版没有这个选项，加上会报错，所以先看它认不认
     local sys="$1" user="$2" out="$3" workdir="$4" bin log
     bin=$(ai_provider_binary "$AI_PROVIDER_JSON")
     command -v "$bin" >/dev/null 2>&1 || { echo "$(ai_msg ERR_BINARY)$bin" >&2; return 1; }
     log="${out}.log"; : > "$log"
     local -a args=(ask --format text)
     [[ "$AI_ALLOW_TOOLS" == true ]] || args+=(--bare)
+    if [[ "$("$bin" ask --help 2>/dev/null </dev/null)" == *--ephemeral* ]]; then args+=(--ephemeral); fi
     ai_cli_run "$log" "$workdir" "$bin" "${args[@]}" \
         < <(cat "$sys"; printf '\n\n---\n\n'; cat "$user") | ai_sanitize > "$out" || { ai_cli_fail "$log"; return 1; }
     [[ -s "$out" ]] || ai_cli_fail "$log"

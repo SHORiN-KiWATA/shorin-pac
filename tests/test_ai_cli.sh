@@ -6,6 +6,8 @@ source "$REPO_DIR/lib/shorin-pac.sh"
 # 假的 AI 命令：FAKE_SAY 是回答，FAKE_RC 是退出码，FAKE_SLEEP 是说完以后再等几秒
 cat > "$WORK/fake" <<'FAKE'
 #!/usr/bin/env bash
+if [[ "$*" == "ask --help" ]]; then echo "${FAKE_HELP:-}"; exit 0; fi
+[[ -z "${FAKE_ARGS:-}" ]] || printf '%s\n' "$*" > "$FAKE_ARGS"
 cat > /dev/null
 out=""
 while (( $# )); do
@@ -47,6 +49,17 @@ for proto in claude-code codex antigravity opencode litemiyu miyu; do
     complete "$proto" '半截' 0 3
     is "$proto：说到一半超时，算失败" "$rc" 1
 done
+# LiteMiyu 认得 --ephemeral 就加上，审查不留下会话；旧版不认得，不能加
+export FAKE_ARGS="$WORK/args"
+AI_CLI_TIMEOUT=20
+for tools in false true; do
+    AI_ALLOW_TOOLS=$tools
+    FAKE_HELP='  --ephemeral                 不保存会话' complete litemiyu '好' 0
+    is "litemiyu：不保存会话（工具 $tools）" "$rc $(grep -c -- '--ephemeral' "$FAKE_ARGS")" "0 1"
+    FAKE_HELP='  --bare' complete litemiyu '好' 0
+    is "litemiyu：旧版不加这个选项（工具 $tools）" "$rc $(grep -c -- '--ephemeral' "$FAKE_ARGS")" "0 0"
+done
+AI_ALLOW_TOOLS=false; unset FAKE_ARGS
 is "不留下中间文件" "$(cd "$WORK" && ls out.payload out.stream 2>/dev/null)" ""
 
 # --- 各家供应商特有的要求：用假的 curl 记下地址和请求头 ---
